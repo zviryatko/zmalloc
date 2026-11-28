@@ -1,0 +1,6 @@
+build/
+build-*/
+*.o
+*.so
+bench/php/zend_bench.php
+bench/out/

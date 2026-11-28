@@ -1,0 +1,57 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  alpine-musl:
+    name: Alpine ${{ matrix.alpine }} (musl, x86_64)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        alpine: ["3.19", "3.21", "edge"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: build and test inside Alpine
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w alpine:${{ matrix.alpine }} sh -ec '
+            apk add --no-cache build-base linux-headers
+            make
+            make test
+            make test-linked
+          '
+
+  alpine-musl-aarch64:
+    name: Alpine 3.21 (musl, aarch64 under QEMU)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - name: build and test inside Alpine arm64
+        run: |
+          docker run --rm --platform linux/arm64 -v "$PWD:/w" -w /w alpine:3.21 sh -ec '
+            apk add --no-cache build-base linux-headers
+            make
+            STRESS_OPS=60000 make test
+          '
+
+  ubuntu-glibc:
+    name: Ubuntu (glibc, LD_PRELOAD and linked)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make
+      - run: make test
+      - run: make test-linked
+
+  warnings:
+    name: -Werror build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make CFLAGS="-O2 -Wall -Wextra -Werror -Wshadow -Wpointer-arith -Wstrict-prototypes"
+      - run: make B=build-ub CFLAGS="-O1 -g -fsanitize=undefined -fno-sanitize-recover=all" test
