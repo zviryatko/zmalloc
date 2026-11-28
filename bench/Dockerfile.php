@@ -5,7 +5,7 @@ FROM alpine:3.21
 
 RUN apk add --no-cache build-base linux-headers bash curl util-linux-misc jemalloc \
     && (apk add --no-cache mimalloc2 || apk add --no-cache mimalloc || true) \
-    && for PHP in $(apk search -q php8 | grep -E '^php8[0-9]$' | sort -Vr); do \
+    && for PHP in $(apk search --no-cache -q php8 | grep -E '^php8[0-9]$' | sort -Vr); do \
          apk add --no-cache $PHP $PHP-dom $PHP-xml $PHP-mbstring $PHP-ctype $PHP-tokenizer \
          && ln -sf /usr/bin/$PHP /usr/local/bin/php && break; \
        done \
