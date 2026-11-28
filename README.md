@@ -47,7 +47,10 @@ them for its own internal allocations). `make test-linked` runs the tests that
 way. It also works on glibc systems, which is how the Ubuntu CI job runs.
 
 Requirements: Linux with `mmap`, `madvise`, `mremap`; x86_64 and aarch64 are
-tested, any 64-bit target with 4 KB pages should work. GCC or clang.
+tested, any 64-bit target with 4 KB pages should work. On a kernel with larger
+pages (16 KB or 64 KB, as on some aarch64, ppc64le and loongarch64 systems)
+zmalloc still works but never purges: freed memory comes back only when a
+whole chunk empties. GCC or clang.
 
 ## How allocation works
 

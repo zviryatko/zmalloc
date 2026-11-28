@@ -166,6 +166,7 @@ struct zm_stats {
 static struct {
     int       init;
     int       madv;            /* MADV_DONTNEED, MADV_FREE or 0 = never purge */
+    int       lazy;            /* purged with MADV_FREE: a purged page may keep its data */
     int       print_stats;
     int       thp;             /* ZM_THP=1: madvise(MADV_HUGEPAGE) on chunks and huge blocks */
     size_t    retain_pages;
@@ -217,7 +218,7 @@ static inline void zm_unlock(void)
 
 static void zm_fatal(const char *msg)
 {
-    (void)!write(2, "zmalloc: ", 7);
+    (void)!write(2, "zmalloc: ", 9);
     (void)!write(2, msg, strlen(msg));
     (void)!write(2, "\n", 1);
     abort();
@@ -383,21 +384,34 @@ static int zm_find_run(const zm_chunk *c, unsigned n, unsigned *start)
 
 /* ---------------------------------------------------------------- purge */
 
+/* Give a free range back to the kernel.  The caller clears its dirty bits only
+   when this succeeds: calloc() skips the memset for pages whose bits are clear,
+   so a range the kernel refused must stay dirty.  A refusal (MADV_FREE on a
+   kernel before 4.5, for example) turns purging off for good. */
+static int zm_release(void *p, size_t len)
+{
+    int saved = errno;
+    if (!H.madv) return 0;   /* 0 is MADV_NORMAL, which releases nothing */
+    if (madvise(p, len, H.madv) == 0) return 1;
+    errno = saved;   /* free() must not change errno */
+    H.madv = 0;
+    return 0;
+}
+
 /* release dirty runs of at least minrun pages until at most target dirty pages remain */
 static void zm_purge_pass(size_t target, unsigned minrun)
 {
-    for (zm_chunk *c = H.chunks; c && H.dirty_pages > target; c = c->hdr.next) {
+    for (zm_chunk *c = H.chunks; c && H.madv && H.dirty_pages > target; c = c->hdr.next) {
         if (!c->hdr.dirty_pages) continue;
         unsigned i = ZM_HDR_PAGES;
-        while (i < ZM_PAGES && H.dirty_pages > target) {
+        while (i < ZM_PAGES && H.madv && H.dirty_pages > target) {
             uint64_t w = c->hdr.dirty_map[i >> 6] >> (i & 63);
             if (!w) { i = (i | 63) + 1; continue; }        /* no dirty page left in this word */
             i += (unsigned)__builtin_ctzll(w);
             unsigned j = i;
             while (j < ZM_PAGES && bm_test(c->hdr.dirty_map, j)) j++;
             unsigned n = j - i;
-            if (n >= minrun) {
-                madvise(zm_page_addr(c, i), (size_t)n * ZM_PAGE_SIZE, H.madv);
+            if (n >= minrun && zm_release(zm_page_addr(c, i), (size_t)n * ZM_PAGE_SIZE)) {
                 bm_clear(c->hdr.dirty_map, i, n);
                 c->hdr.dirty_pages -= n;
                 H.dirty_pages -= n;
@@ -412,9 +426,10 @@ static void zm_purge_pass(size_t target, unsigned minrun)
 /* release the whole body of every empty chunk that still has dirty pages: one call per chunk */
 static void zm_purge_empty_chunks(size_t target)
 {
-    for (zm_chunk *c = H.chunks; c && H.dirty_pages > target; c = c->hdr.next) {
+    for (zm_chunk *c = H.chunks; c && H.madv && H.dirty_pages > target; c = c->hdr.next) {
         if (c->hdr.free_pages != ZM_USABLE_PAGES || !c->hdr.dirty_pages) continue;
-        madvise(zm_page_addr(c, ZM_HDR_PAGES), (size_t)ZM_USABLE_PAGES * ZM_PAGE_SIZE, H.madv);
+        if (!zm_release(zm_page_addr(c, ZM_HDR_PAGES), (size_t)ZM_USABLE_PAGES * ZM_PAGE_SIZE))
+            break;
         memset(c->hdr.dirty_map, 0, sizeof c->hdr.dirty_map);
         H.dirty_pages -= c->hdr.dirty_pages;
         ST_INC(madvise_calls);
@@ -427,16 +442,15 @@ static void zm_purge_empty_chunks(size_t target)
    scattered dirty pages cost one call per free run instead of one per page */
 static void zm_purge_free_runs(size_t target)
 {
-    for (zm_chunk *c = H.chunks; c && H.dirty_pages > target; c = c->hdr.next) {
+    for (zm_chunk *c = H.chunks; c && H.madv && H.dirty_pages > target; c = c->hdr.next) {
         if (!c->hdr.dirty_pages) continue;
         unsigned i = ZM_HDR_PAGES;
-        while (i < ZM_PAGES && H.dirty_pages > target) {
+        while (i < ZM_PAGES && H.madv && H.dirty_pages > target) {
             if (bm_test(c->hdr.used_map, i)) { i++; continue; }
             unsigned j = i;
             while (j < ZM_PAGES && !bm_test(c->hdr.used_map, j)) j++;
             unsigned dirty = bm_count(c->hdr.dirty_map, i, j - i);
-            if (dirty) {
-                madvise(zm_page_addr(c, i), (size_t)(j - i) * ZM_PAGE_SIZE, H.madv);
+            if (dirty && zm_release(zm_page_addr(c, i), (size_t)(j - i) * ZM_PAGE_SIZE)) {
                 bm_clear(c->hdr.dirty_map, i, j - i);
                 c->hdr.dirty_pages -= dirty;
                 H.dirty_pages -= dirty;
@@ -883,6 +897,13 @@ static void zm_init(void)
         if (!strcmp(m, "free")) H.madv = MADV_FREE;
         else if (!strcmp(m, "none")) H.madv = 0;
     }
+    H.lazy = H.madv == MADV_FREE;   /* stays set if purging is turned off later */
+    /* The layout assumes 4 KB pages.  With larger kernel pages, madvise()
+       rounds a range up to whole kernel pages and would also release live
+       pages after a free run, or refuses a range that does not start on a
+       kernel page.  Purging stays off there; empty chunks are still unmapped,
+       because 2 MB is a multiple of every page size. */
+    if (sysconf(_SC_PAGESIZE) != (long)ZM_PAGE_SIZE) H.madv = 0;
     H.print_stats = zm_env_long("ZMALLOC_STATS", 0) != 0;
     H.thp = zm_env_long("ZMALLOC_THP", 0) != 0;
     H.init = 1;
@@ -1060,7 +1081,7 @@ ZM_EXPORT void *calloc(size_t n, size_t m)
         int clean = 0;
         p = zm_alloc_large(size, &clean);
         /* with MADV_FREE a purged page may still hold old data; otherwise clean == zero */
-        if (clean && H.madv != MADV_FREE) need_zero = 0;
+        if (clean && !H.lazy) need_zero = 0;
     } else {
         p = zm_alloc_huge(size, 0);   /* fresh mmap is zero */
         need_zero = 0;
