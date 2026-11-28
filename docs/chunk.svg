@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="420" viewBox="0 0 960 420" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="13">
-  <rect width="960" height="420" fill="#fbfaf7"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="470" viewBox="0 0 960 470" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="13">
+  <rect width="960" height="470" fill="#fbfaf7"/>
   <text x="24" y="32" font-size="17" font-weight="600" fill="#1d1f24">A chunk: 2 MB, aligned to 2 MB, 512 pages of 4 KB</text>
 
   <!-- whole chunk bar (not to scale) -->
@@ -24,24 +24,14 @@
   <!-- zoom into the data pages -->
   <text x="24" y="172" font-size="14" font-weight="600" fill="#1d1f24">Data pages, one square per 4 KB page (example state)</text>
   <g stroke="#8a8f99" stroke-width="1">
-    <!-- row of 32 example pages, 26 px each starting x=24 -->
-    <!-- small run, 32 B bin, 1 page -->
     <rect x="24" y="184" width="26" height="40" fill="#5fb9d4"/>
-    <!-- small run, 1280 B bin, 5 pages -->
     <rect x="50" y="184" width="130" height="40" fill="#9fcbdb"/>
-    <!-- large block, 12 pages -->
     <rect x="180" y="184" width="312" height="40" fill="#e6c87a"/>
-    <!-- dirty free pages, 4 -->
     <rect x="492" y="184" width="104" height="40" fill="#e9c4b8"/>
-    <!-- small run 128 B, 1 page -->
     <rect x="596" y="184" width="26" height="40" fill="#5fb9d4"/>
-    <!-- clean free pages, 7 -->
     <rect x="622" y="184" width="182" height="40" fill="#f3f1ea"/>
-    <!-- small run 2048 B, 2 pages -->
     <rect x="804" y="184" width="52" height="40" fill="#9fcbdb"/>
-    <!-- dirty free 3 -->
     <rect x="856" y="184" width="78" height="40" fill="#e9c4b8"/>
-    <!-- page grid lines -->
     <g stroke="#ffffff" stroke-opacity="0.7">
       <line x1="76" y1="184" x2="76" y2="224"/><line x1="102" y1="184" x2="102" y2="224"/><line x1="128" y1="184" x2="128" y2="224"/><line x1="154" y1="184" x2="154" y2="224"/>
       <line x1="206" y1="184" x2="206" y2="224"/><line x1="232" y1="184" x2="232" y2="224"/><line x1="258" y1="184" x2="258" y2="224"/><line x1="284" y1="184" x2="284" y2="224"/><line x1="310" y1="184" x2="310" y2="224"/><line x1="336" y1="184" x2="336" y2="224"/><line x1="362" y1="184" x2="362" y2="224"/><line x1="388" y1="184" x2="388" y2="224"/><line x1="414" y1="184" x2="414" y2="224"/><line x1="440" y1="184" x2="440" y2="224"/><line x1="466" y1="184" x2="466" y2="224"/>
@@ -67,22 +57,23 @@
     <text x="895" y="240" text-anchor="middle">free, dirty</text>
   </g>
 
-  <!-- legend -->
+  <!-- legend, one item per row where the text is long -->
   <g font-size="11.5" fill="#1d1f24">
     <rect x="24" y="272" width="14" height="14" fill="#5fb9d4" stroke="#8a8f99"/><text x="44" y="283">small-object run (one size class, 1–7 pages)</text>
-    <rect x="300" y="272" width="14" height="14" fill="#e6c87a" stroke="#8a8f99"/><text x="320" y="283">large block (3 KB – 2 MB, whole pages)</text>
-    <rect x="560" y="272" width="14" height="14" fill="#e9c4b8" stroke="#8a8f99"/><text x="580" y="283">free page still resident ("dirty", counted against ZMALLOC_RETAIN_KB)</text>
-    <rect x="24" y="296" width="14" height="14" fill="#f3f1ea" stroke="#8a8f99"/><text x="44" y="307">free page not resident ("clean": fresh from mmap or given back with madvise)</text>
+    <rect x="400" y="272" width="14" height="14" fill="#e6c87a" stroke="#8a8f99"/><text x="420" y="283">large block (3 KB – 2 MB, whole pages)</text>
+    <rect x="24" y="296" width="14" height="14" fill="#e9c4b8" stroke="#8a8f99"/><text x="44" y="307">free page still resident ("dirty"): counted against ZMALLOC_RETAIN_KB, released by the next purge</text>
+    <rect x="24" y="320" width="14" height="14" fill="#f3f1ea" stroke="#8a8f99"/><text x="44" y="331">free page not resident ("clean"): fresh from mmap or already given back with madvise</text>
   </g>
 
   <!-- free(p) arithmetic -->
+  <text x="24" y="366" font-weight="600" font-size="13" fill="#1d1f24">How free(p) finds its metadata, with no header in front of the object:</text>
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" fill="#1d1f24">
-    <text x="24" y="346" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-weight="600" font-size="13">How free(p) finds its metadata, with no header in front of the object:</text>
-    <text x="24" y="368">chunk  = p &amp; ~(2 MB - 1)              // 2 MB alignment</text>
-    <text x="24" y="386">page   = (p - chunk) &gt;&gt; 12             // 4 KB pages</text>
-    <text x="24" y="404">record = chunk-&gt;pages[page]            // kind, bin, run start, free list</text>
-    <text x="520" y="368" fill="#5d6270">blocks larger than 507 pages live in their own 2 MB-aligned mapping;</text>
-    <text x="520" y="386" fill="#5d6270">p itself is then 2 MB aligned, which no in-chunk pointer can be</text>
-    <text x="520" y="404" fill="#5d6270">(the first usable page is page 5), so that case needs no lookup either.</text>
+    <text x="24" y="388">chunk  = p &amp; ~(2 MB - 1)        // 2 MB alignment of every chunk</text>
+    <text x="24" y="406">page   = (p - chunk) &gt;&gt; 12       // 4 KB pages</text>
+    <text x="24" y="424">record = chunk-&gt;pages[page]      // kind, bin, run start, free list</text>
+  </g>
+  <g font-size="11.5" fill="#5d6270">
+    <text x="24" y="448">Blocks larger than 507 pages live in their own 2 MB-aligned mapping, so p itself is 2 MB aligned there.</text>
+    <text x="24" y="464">No pointer inside a chunk can be (the first usable page is page 5), so that case needs no lookup either.</text>
   </g>
 </svg>
