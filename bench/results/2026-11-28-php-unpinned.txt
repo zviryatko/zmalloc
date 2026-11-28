@@ -1,0 +1,50 @@
+php: PHP 8.4.27 (cli) (built: Oct 22 2026 21:57:05) (NTS)
+allocators: musl/libc, zmalloc, jemalloc (/usr/lib/libjemalloc.so.2), mimalloc (/usr/lib/libmimalloc.so.2)
+
+zend_bench
+config                wall ms  vs base  peak RSS MB  vs base after frees MB  vs base
+zendmm                    292     100%         15.4     100%              -
+zendmm+zmalloc            291     100%         15.6     101%              -
+libc                      305     104%         14.9      96%              -
+zmalloc                   292     100%         16.3     105%              -
+jemalloc                  305     105%         21.8     141%              -
+mimalloc                 1713     587%         20.3     131%              -
+
+strings
+config                wall ms  vs base  peak RSS MB  vs base after frees MB  vs base
+zendmm                    880     100%        157.8     100%          125.7     100%
+zendmm+zmalloc            892     101%        157.6     100%          125.7     100%
+libc                     1062     121%        169.2     107%           13.4      11%
+zmalloc                   883     100%        163.9     104%           15.9      13%
+jemalloc                  989     112%        183.8     116%          148.4     118%
+mimalloc                 1292     147%        180.2     114%          148.2     118%
+
+json
+config                wall ms  vs base  peak RSS MB  vs base after frees MB  vs base
+zendmm                   1138     100%        389.3     100%          296.6     100%
+zendmm+zmalloc           1160     102%        389.1     100%          296.5     100%
+libc                     1577     139%        452.3     116%           18.4       6%
+zmalloc                  1271     112%        378.8      97%           16.0       5%
+jemalloc                 1356     119%        479.9     123%          111.8      38%
+mimalloc                20271    1781%        479.1     123%          465.7     157%
+
+objects
+config                wall ms  vs base  peak RSS MB  vs base after frees MB  vs base
+zendmm                    491     100%        252.6     100%          236.7     100%
+zendmm+zmalloc            493     100%        253.8     100%          237.7     100%
+libc                      697     142%        283.7     112%           24.7      10%
+zmalloc                   555     113%        263.8     104%           24.4      10%
+jemalloc                  554     113%        341.7     135%          115.1      49%
+mimalloc                  829     169%        291.2     115%          270.9     114%
+
+composite
+config                wall ms  vs base  peak RSS MB  vs base after frees MB  vs base
+zendmm                    312     100%        142.2     100%          112.5     100%
+zendmm+zmalloc            285      91%        140.7      99%          115.1     102%
+libc                      435     139%         92.5      65%           13.8      12%
+zmalloc                   311      99%         79.1      56%           19.4      17%
+jemalloc                  309      99%        106.8      75%           73.6      65%
+mimalloc                  466     149%         90.9      64%           60.6      54%
+
+peak RSS: whole process; after frees: RSS the script reports after dropping its data (zend_bench has none).
+vs base: relative to stock PHP (ZendMM + libc), lower is better.  raw rows: bench/out/php.txt

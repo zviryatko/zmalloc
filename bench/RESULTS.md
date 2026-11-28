@@ -108,3 +108,23 @@ allocation-heavy synthetic patterns (random free and re-allocate, bursts)
 musl is 3–5× slower than zmalloc; jemalloc is the only faster allocator and
 keeps freed memory resident (77 MB after free where zmalloc keeps 10–32 MB
 and musl 4 MB).
+
+## Unpinned run, all cores (2026-11-28)
+
+`bench/php.sh 5` and `bench/ruby.sh 3` in the Alpine 3.21 Docker images, no
+`CPU=` pinning, on a 32-CPU x86_64 host (PHP 8.4.27, Ruby 3.3.14 +YJIT). Full
+tables: `bench/results/2026-11-28-php-unpinned.txt` and
+`bench/results/2026-11-28-ruby-unpinned.txt`.
+
+PHP, wall time against stock ZendMM, `USE_ZEND_ALLOC=0` + allocator:
+
+| script | musl | zmalloc | jemalloc | mimalloc |
+|---|---|---|---|---|
+| strings | 121 % | 100 % | 112 % | 147 % |
+| json | 139 % | 112 % | 119 % | 1,781 % |
+| objects | 142 % | 113 % | 113 % | 169 % |
+| composite | 139 % | 99 % | 99 % | 149 % |
+
+Ruby, iteration time against musl (optcarrot: time per frame), five benchmarks
+of the default set: zmalloc 90 % (lobsters), 95 % (railsbench), 95 % (optcarrot),
+96 % (liquid-render), 100 % (activerecord); system time 25–60 % of musl's.
