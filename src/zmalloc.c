@@ -4,9 +4,10 @@
  *
  *   - 2 MB chunks aligned to 2 MB, so free(p) finds its chunk by masking.
  *   - 4 KB pages; a 32-byte record per page at the start of each chunk.
- *   - 26 size classes (16..3072 B, multiples of 16), each kept in runs of
- *     1-7 pages with a bump pointer and an intrusive free list per run.
- *   - 3 KB..2 MB blocks are runs of whole pages, first-fit in a bitmap.
+ *   - 35 size classes (16..3072 B in 16-byte steps, 3.5..14 KB in jemalloc's
+ *     1.25x steps), each kept in runs of 1-7 pages with a bump pointer and
+ *     an intrusive free list per run.
+ *   - 14 KB..2 MB blocks are runs of whole pages, first-fit in a bitmap.
  *   - Larger blocks are mmap'd directly, 2 MB aligned, 2 MB granular.
  *
  * Returning memory:
@@ -28,6 +29,7 @@
  *
  * Build:  cc -O2 -shared -fPIC -fvisibility=hidden -o libzmalloc.so zmalloc.c
  *         -DZMALLOC_STATS : keep counters, print them at exit when ZMALLOC_STATS=1
+ *                           (also exports zm_dump_stats() and zm_resident_kb() for probes)
  *         -DZMALLOC_DEBUG : poison freed memory, check free list membership
  * Env:    ZMALLOC_RETAIN_KB (16384), ZMALLOC_CACHE_CHUNKS (1),
  *         ZMALLOC_MADV (dontneed|free|none), ZMALLOC_STATS (0|1),
@@ -67,9 +69,9 @@
 #define ZM_PAGES        ((unsigned)(ZM_CHUNK_SIZE / ZM_PAGE_SIZE))   /* 512 */
 #define ZM_HDR_PAGES    5u                       /* 16 KB page records + chunk header */
 #define ZM_USABLE_PAGES (ZM_PAGES - ZM_HDR_PAGES)                    /* 507 */
-#define ZM_MAX_SMALL    3072u
+#define ZM_MAX_SMALL    14336u
 #define ZM_MAX_LARGE    ((size_t)ZM_USABLE_PAGES * ZM_PAGE_SIZE)     /* 2076672 */
-#define ZM_NBINS        26
+#define ZM_NBINS        35
 #define ZM_MAGIC        0x5a4d4d32u                                  /* "ZMM2" */
 #define ZM_HUGE_BIN     1                                            /* 32 B bin for huge-block records */
 
@@ -88,6 +90,9 @@ static const struct zm_bin_info zm_bins[ZM_NBINS] = {
     B(160, 1),  B(192, 1),  B(224, 1),  B(256, 1),  B(320, 1),  B(384, 1),  B(448, 1),  B(512, 1),
     B(640, 1),  B(768, 1),  B(896, 1),  B(1024, 1),
     B(1280, 5), B(1536, 3), B(1792, 7), B(2048, 2), B(2560, 5), B(3072, 3),
+    /* 3.5 KB .. 14 KB in runs, like jemalloc's classes: a 4097-byte request
+       (Ruby's 4 KB string capacity plus terminator) costs 5 KB, not 8 KB */
+    B(3584, 7), B(4096, 1), B(5120, 5), B(6144, 3), B(7168, 7), B(8192, 2), B(10240, 5), B(12288, 3), B(14336, 7),
 };
 #undef B
 
@@ -622,7 +627,7 @@ static void *zm_alloc_large(size_t size, int *clean)
     void *p = zm_pages_alloc(n, &c, &s, clean);
     if (UNLIKELY(!p)) return NULL;
     zm_page *pg = &c->pages[s];
-    pg->free = NULL;
+    pg->free = (void *)(uintptr_t)size;   /* requested size, for statistics only */
     pg->next = pg->prev = NULL;
     pg->used = 0;
     pg->bump = 0;
@@ -816,14 +821,15 @@ static void *zm_realloc_locked(void *p, size_t size)
         old = (size_t)on * ZM_PAGE_SIZE;
         if (size > ZM_MAX_SMALL && size <= ZM_MAX_LARGE) {
             unsigned n = zm_pages_for(size);
-            if (n == on) { ST_INC(realloc_inplace); return p; }
+            if (n == on) { pg->free = (void *)(uintptr_t)size; ST_INC(realloc_inplace); return p; }
             if (n < on) {
                 zm_pages_free(c, i + n, on - n);
                 pg->len = (uint16_t)n;
+                pg->free = (void *)(uintptr_t)size;
                 ST_INC(realloc_inplace);
                 return p;
             }
-            if (zm_try_grow_large(c, i, on, n)) { ST_INC(realloc_inplace); return p; }
+            if (zm_try_grow_large(c, i, on, n)) { pg->free = (void *)(uintptr_t)size; ST_INC(realloc_inplace); return p; }
         }
         break;
     }
@@ -912,6 +918,49 @@ static void zm_print_stats(void)
     F("chunks_mapped", H.st.chunks_mapped); F("chunks_unmapped", H.st.chunks_unmapped);
     F("peak_chunks", H.st.peak_chunks); F("chunks_now", H.chunks_count);
     F("dirty_pages_now", H.dirty_pages);
+    {
+        /* where the mapped pages are: small runs (and how full), large blocks, free */
+        uint64_t srun_pages = 0, srun_live = 0, srun_cap = 0, sruns = 0, lrun_pages = 0, free_pages = 0, huge_kb = 0, nhuge = 0;
+        uint64_t res_total = 0, res_free_dirty = 0, res_free_clean = 0, res_used = 0, lrun_req = 0, lrun_hist[17] = {0};
+        for (zm_chunk *c = H.chunks; c; c = c->hdr.next) {
+            static unsigned char vec[ZM_PAGES];
+            int have_vec = mincore(c, ZM_CHUNK_SIZE, vec) == 0;
+            for (unsigned i = ZM_HDR_PAGES; i < ZM_PAGES; i++) {
+                zm_page *pg = &c->pages[i];
+                int res = have_vec ? (vec[i] & 1) : 0;
+                res_total += res;
+                switch (PG_KIND(pg)) {
+                case PG_SRUN:
+                    sruns++;
+                    srun_pages += pg->len;
+                    srun_live += (uint64_t)pg->used * zm_bins[pg->bin].size;
+                    srun_cap += (uint64_t)zm_bins[pg->bin].count * zm_bins[pg->bin].size;
+                    res_used += res;
+                    break;
+                case PG_LRUN:
+                    lrun_pages += pg->len; res_used += res;
+                    lrun_req += (uintptr_t)pg->free;
+                    if (pg->len <= 16) lrun_hist[pg->len]++; else lrun_hist[0]++;
+                    break;
+                case PG_FREE:
+                    free_pages++;
+                    if (bm_test(c->hdr.dirty_map, i)) res_free_dirty += res; else res_free_clean += res;
+                    break;
+                default: res_used += res; break;
+                }
+            }
+        }
+        F("resident_pages", res_total); F("resident_used_pages", res_used);
+        F("resident_free_dirty", res_free_dirty); F("resident_free_clean", res_free_clean);
+        for (struct zm_huge *h = H.huge; h; h = h->next) { nhuge++; huge_kb += h->size / 1024; }
+        F("sruns_now", sruns); F("srun_pages_now", srun_pages);
+        F("srun_live_kb", srun_live / 1024); F("srun_cap_kb", srun_cap / 1024);
+        F("lrun_pages_now", lrun_pages); F("lrun_req_kb", lrun_req / 1024); F("free_pages_now", free_pages);
+        p = zm_fmt_s(p, " zm_lrun_hist=");
+        for (unsigned k = 1; k <= 16; k++) { p = zm_fmt_u(p, lrun_hist[k]); *p++ = ','; }
+        p = zm_fmt_u(p, lrun_hist[0]);
+        F("huge_now", nhuge); F("huge_kb_now", huge_kb);
+    }
     F("realloc_inplace", H.st.realloc_inplace); F("realloc_moved", H.st.realloc_moved);
     p = zm_fmt_s(p, "\nZMALLOC:zm_bins=");
     for (unsigned b = 0; b < ZM_NBINS; b++) {
@@ -923,6 +972,35 @@ static void zm_print_stats(void)
     (void)!write(2, buf, (size_t)(p - buf));
 }
 #undef F
+#endif
+
+#ifdef ZMALLOC_STATS
+/* resident pages inside chunks and huge blocks, in kB (mincore); for probes */
+ZM_EXPORT size_t zm_resident_kb(void)
+{
+    static unsigned char vec[ZM_PAGES];
+    size_t res = 0;
+    zm_lock();
+    for (zm_chunk *c = H.chunks; c; c = c->hdr.next)
+        if (mincore(c, ZM_CHUNK_SIZE, vec) == 0)
+            for (unsigned i = 0; i < ZM_PAGES; i++) res += vec[i] & 1;
+    for (struct zm_huge *h = H.huge; h; h = h->next)
+        for (size_t off = 0; off < h->size; off += ZM_CHUNK_SIZE)
+            if (mincore((char *)h->ptr + off, ZM_CHUNK_SIZE < h->size - off ? ZM_CHUNK_SIZE : h->size - off, vec) == 0)
+                for (unsigned i = 0; i < (ZM_CHUNK_SIZE < h->size - off ? ZM_CHUNK_SIZE : h->size - off) / ZM_PAGE_SIZE; i++) res += vec[i] & 1;
+    zm_unlock();
+    return res * (ZM_PAGE_SIZE / 1024);
+}
+#endif
+
+#ifdef ZMALLOC_STATS
+/* print the stats line now (probes call this through dlsym) */
+ZM_EXPORT void zm_dump_stats(void)
+{
+    zm_lock();
+    zm_print_stats();
+    zm_unlock();
+}
 #endif
 
 static void zm_atfork_prepare(void) { zm_lock(); }

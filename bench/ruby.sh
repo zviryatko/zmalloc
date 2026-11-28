@@ -71,28 +71,30 @@ done
 awk '
 function med(arr, n,   i, j, t) { for (i = 2; i <= n; i++) { t = arr[i]; j = i - 1; while (j > 0 && arr[j] > t) { arr[j+1] = arr[j]; j-- } arr[j+1] = t } return (n % 2) ? arr[(n+1)/2] : (arr[n/2] + arr[n/2+1]) / 2 }
 {
-    b = $1; c = $2; m = ""; rss = ""; sy = ""; ok = 1
-    for (i = 3; i <= NF; i++) { split($i, kv, "="); if (kv[1] == "metric") m = kv[2]; if (kv[1] == "maxrss_kb") rss = kv[2]; if (kv[1] == "sys_ms") sy = kv[2]; if (kv[1] == "exit" && kv[2] != 0) ok = 0 }
+    b = $1; c = $2; m = ""; rss = ""; sy = ""; end = ""; ok = 1
+    for (i = 3; i <= NF; i++) { split($i, kv, "="); if (kv[1] == "metric") m = kv[2]; if (kv[1] == "maxrss_kb") rss = kv[2]; if (kv[1] == "rss_kb") end = kv[2]; if (kv[1] == "sys_ms") sy = kv[2]; if (kv[1] == "exit" && kv[2] != 0) ok = 0 }
     if (!ok || m == "") next
-    n[b, c]++; M[b, c, n[b, c]] = m + 0; R[b, c, n[b, c]] = rss + 0; S[b, c, n[b, c]] = sy + 0
+    n[b, c]++; M[b, c, n[b, c]] = m + 0; R[b, c, n[b, c]] = rss + 0; S[b, c, n[b, c]] = sy + 0; E[b, c, n[b, c]] = end + 0
     if (!(b in seen_b)) { seen_b[b] = ++nb; order_b[nb] = b }
     if (!(c in seen_c)) { seen_c[c] = ++nc; order_c[nc] = c }
 }
 END {
     for (bi = 1; bi <= nb; bi++) {
         b = order_b[bi]; unit = (b == "optcarrot") ? "fps" : "iter ms"
-        printf "\n%s\n%-10s %10s %8s %10s %8s\n", b, "config", unit, "vs libc", "max RSS MB", "sys ms"
-        base = 0
+        printf "\n%s\n%-10s %10s %8s %12s %8s %11s %8s %8s\n", b, "config", unit, "vs libc", "RSS end MB", "vs libc", "peak RSS MB", "vs libc", "sys ms"
+        base = 0; rbase = 0; ebase = 0
         for (ci = 1; ci <= nc; ci++) {
             c = order_c[ci]; k = n[b, c] + 0
             if (!k) { printf "%-10s %10s\n", c, "failed"; continue }
-            for (i = 1; i <= k; i++) { m[i] = M[b, c, i]; r[i] = R[b, c, i]; s[i] = S[b, c, i] }
-            mm = med(m, k); mr = med(r, k); ms = med(s, k)
-            if (!base) base = mm
+            for (i = 1; i <= k; i++) { m[i] = M[b, c, i]; r[i] = R[b, c, i]; s[i] = S[b, c, i]; e[i] = E[b, c, i] }
+            mm = med(m, k); mr = med(r, k); ms = med(s, k); me = med(e, k)
+            if (!base) { base = mm; rbase = mr; ebase = me }
             pct = (b == "optcarrot") ? 100 * base / mm : 100 * mm / base
-            printf "%-10s %10.1f %7.0f%% %10.1f %8.0f\n", c, mm, pct, mr / 1024, ms
+            if (me > 0) printf "%-10s %10.1f %7.0f%% %12.1f %7.0f%% %11.1f %7.0f%% %8.0f\n", c, mm, pct, me / 1024, 100 * me / ebase, mr / 1024, 100 * mr / rbase, ms
+            else        printf "%-10s %10.1f %7.0f%% %12s %8s %11.1f %7.0f%% %8.0f\n", c, mm, pct, "-", "", mr / 1024, 100 * mr / rbase, ms
         }
     }
 }' $OUT/ruby.txt
 echo
-echo "raw rows: $OUT/ruby.txt   (\"vs libc\" is time relative to musl: lower is better, fps inverted)"
+echo "RSS end: resident set after a full GC at the end of the run (harness); peak RSS: whole process."
+echo "\"vs libc\": relative to musl, lower is better (fps inverted).  raw rows: $OUT/ruby.txt"

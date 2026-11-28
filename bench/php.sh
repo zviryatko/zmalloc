@@ -58,27 +58,29 @@ done
 awk '
 function med(arr, n,   i, j, t) { for (i = 2; i <= n; i++) { t = arr[i]; j = i - 1; while (j > 0 && arr[j] > t) { arr[j+1] = arr[j]; j-- } arr[j+1] = t } return (n % 2) ? arr[(n+1)/2] : (arr[n/2] + arr[n/2+1]) / 2 }
 {
-    s = $1; c = $2; wall = ""; rss = ""
-    for (i = 3; i <= NF; i++) { split($i, kv, "="); if (kv[1] == "wall_ms") wall = kv[2]; if (kv[1] == "maxrss_kb") rss = kv[2]; if (kv[1] == "exit" && kv[2] != 0) wall = "" }
+    s = $1; c = $2; wall = ""; rss = ""; after = ""
+    for (i = 3; i <= NF; i++) { split($i, kv, "="); if (kv[1] == "wall_ms") wall = kv[2]; if (kv[1] == "maxrss_kb") rss = kv[2]; if (kv[1] == "rss_after_free_kb" || kv[1] == "rss_end_kb") after = kv[2]; if (kv[1] == "exit" && kv[2] != 0) wall = "" }
     if (wall == "") { fails[s, c]++; next }
-    n[s, c]++; W[s, c, n[s, c]] = wall + 0; R[s, c, n[s, c]] = rss + 0
+    n[s, c]++; W[s, c, n[s, c]] = wall + 0; R[s, c, n[s, c]] = rss + 0; A[s, c, n[s, c]] = after + 0
     if (!(s in seen_s)) { seen_s[s] = ++ns; order_s[ns] = s }
     if (!(c in seen_c)) { seen_c[c] = ++nc; order_c[nc] = c }
 }
 END {
     for (si = 1; si <= ns; si++) {
         s = order_s[si]
-        printf "\n%s\n%-18s %10s %8s %10s\n", s, "config", "wall ms", "vs base", "max RSS MB"
-        base = 0
+        printf "\n%s\n%-18s %10s %8s %12s %8s %14s %8s\n", s, "config", "wall ms", "vs base", "peak RSS MB", "vs base", "after frees MB", "vs base"
+        base = 0; rbase = 0; abase = 0
         for (ci = 1; ci <= nc; ci++) {
             c = order_c[ci]; k = n[s, c] + 0
             if (!k) { printf "%-18s %10s\n", c, "failed"; continue }
-            for (i = 1; i <= k; i++) { w[i] = W[s, c, i]; r[i] = R[s, c, i] }
-            mw = med(w, k); mr = med(r, k)
-            if (!base) base = mw
-            printf "%-18s %10.0f %7.0f%% %10.1f\n", c, mw, 100 * mw / base, mr / 1024
+            for (i = 1; i <= k; i++) { w[i] = W[s, c, i]; r[i] = R[s, c, i]; a[i] = A[s, c, i] }
+            mw = med(w, k); mr = med(r, k); ma = med(a, k)
+            if (!base) { base = mw; rbase = mr; abase = ma }
+            if (ma > 0) printf "%-18s %10.0f %7.0f%% %12.1f %7.0f%% %14.1f %7.0f%%\n", c, mw, 100 * mw / base, mr / 1024, 100 * mr / rbase, ma / 1024, 100 * ma / abase
+            else        printf "%-18s %10.0f %7.0f%% %12.1f %7.0f%% %14s\n", c, mw, 100 * mw / base, mr / 1024, 100 * mr / rbase, "-"
         }
     }
 }' $OUT/php.txt
 echo
-echo "raw rows: $OUT/php.txt"
+echo "peak RSS: whole process; after frees: RSS the script reports after dropping its data (zend_bench has none)."
+echo "vs base: relative to stock PHP (ZendMM + libc), lower is better.  raw rows: $OUT/php.txt"

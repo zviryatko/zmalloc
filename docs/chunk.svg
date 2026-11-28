@@ -61,7 +61,7 @@
   <!-- legend, one item per row where the text is long -->
   <g font-size="11.5" fill="#1d1f24">
     <rect x="24" y="272" width="14" height="14" fill="#5fb9d4" stroke="#8a8f99"/><text x="44" y="283">small-object run (one size class, 1–7 pages)</text>
-    <rect x="400" y="272" width="14" height="14" fill="#e6c87a" stroke="#8a8f99"/><text x="420" y="283">large block (3 KB – 2 MB, whole pages)</text>
+    <rect x="400" y="272" width="14" height="14" fill="#e6c87a" stroke="#8a8f99"/><text x="420" y="283">large block (14 KB – 2 MB, whole pages)</text>
     <rect x="24" y="296" width="14" height="14" fill="#e9c4b8" stroke="#8a8f99"/><text x="44" y="307">free page still resident ("dirty"): counted against ZMALLOC_RETAIN_KB, released by the next purge</text>
     <rect x="24" y="320" width="14" height="14" fill="#f3f1ea" stroke="#8a8f99"/><text x="44" y="331">free page not resident ("clean"): fresh from mmap or already given back with madvise</text>
   </g>

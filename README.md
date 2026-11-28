@@ -62,13 +62,13 @@ Three size tiers share that layout:
 
 | request size | tier | how it is placed |
 |---|---|---|
-| 1 … 3,072 B | **small** | a slot in a *run*: 1–7 pages dedicated to one of 26 size classes (16, 32, 48, … 3,072 B, all multiples of 16) |
-| 3,073 B … 2,076,672 B | **large** | a run of whole pages, found first-fit in the chunk's page bitmap |
+| 1 … 14,336 B | **small** | a slot in a *run*: 1–7 pages dedicated to one of 35 size classes: 16, 32, 48, … 3,072 B in 16-byte steps, then 3,584, 4,096, 5,120, 6,144, 7,168, 8,192, 10,240, 12,288, 14,336 B (jemalloc's 1.25× steps) |
+| 14,337 B … 2,076,672 B | **large** | a run of whole pages, found first-fit in the chunk's page bitmap |
 | larger | **huge** | its own 2 MB-aligned mapping, size rounded up to 2 MB (untouched tail pages cost no memory) |
 
 `malloc(size)` for a small object:
 
-1. `bin = table[(size + 15) / 16]`, a 193-entry lookup filled at start-up.
+1. `bin = table[(size + 15) / 16]`, an 897-entry lookup filled at start-up.
 2. Take the bin's current run. If there is none, ask the page layer for the
    bin's run size (1–7 pages) and initialise its page record.
 3. Pop a slot from the run's intrusive free list; if the list is empty, take
@@ -164,7 +164,9 @@ glibc, and builds with `-Werror` and UBSan.
 `bench/php.sh` and `bench/ruby.sh` compare zmalloc with the system allocator,
 jemalloc and mimalloc on PHP CLI scripts and on optcarrot plus Shopify's
 yjit-bench; `bench/Dockerfile.php` and `bench/Dockerfile.ruby` build Alpine
-images with everything installed. See [bench/README.md](bench/README.md).
+images with everything installed. See [bench/README.md](bench/README.md);
+the measured tables, including the memory comparison and how the lobsters
+RSS gap was traced, are in [bench/RESULTS.md](bench/RESULTS.md).
 
 Numbers from the development machine (Alpine 3.24 containers, Ryzen 7 PRO
 7840U, one pinned core, medians), relative to musl mallocng:
@@ -193,7 +195,7 @@ next to it (extensions, libxml, OpenSSL: preloading it under stock ZendMM gave
   workers; not for a multithreaded allocator-bound program (use jemalloc or
   mimalloc there).
 - No `mallinfo`, `mallopt`, `valloc`, `pvalloc`; `malloc_trim(0)` is provided.
-- Small sizes are rounded to 16-byte classes; a 24-byte object costs 32 bytes.
+- Small sizes are rounded to 16-byte classes (a 24-byte object costs 32 bytes) and 3.5–14 KB requests to 1.25× classes (a 4,097-byte request costs 5 KB; without those classes it would cost a whole 8 KB, which is what made Ruby heaps 10 % larger than under jemalloc).
 - Huge blocks are 2 MB granular in address space (not in RSS).
 
 ## License

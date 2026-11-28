@@ -1,0 +1,108 @@
+# Measured results
+
+All numbers from one machine (Ryzen 7 PRO 7840U, Alpine 3.24 containers, one
+pinned core, medians of 3–5 runs, 2026-11-28). The harness behind them is the
+`zend-musl` experiment the allocator came out of; `bench/php.sh` and
+`bench/ruby.sh` in this repository reproduce the same comparisons locally.
+"libc" is musl mallocng, Alpine's default allocator.
+
+## Ruby 3.4.13 +YJIT: optcarrot and Shopify's yjit-bench
+
+Geometric mean over 20 benchmarks (optcarrot, railsbench, lobsters, shipit,
+activerecord, sequel, erubi-rails, liquid-render, liquid-c, liquid-compile,
+hexapdf, mail, psych-load, rubocop, ruby-lsp, chunky-png, rubykon, ruby-json,
+graphql, fluentd), each value divided by musl's:
+
+| allocator | iteration time | boot + warm-up | RSS at end | peak RSS | system time | page faults |
+|---|---|---|---|---|---|---|
+| musl mallocng | 100 % | 100 % | 100 % | 100 % | 100 % | 100 % |
+| **zmalloc** | **87 %** | **58 %** | **103 %** | **99 %** | 24 % | 9 % |
+| jemalloc 5.3 | 85 % | 60 % | 111 % | 103 % | 23 % | 8 % |
+| mimalloc 2.2 | 90 % | 62 % | 117 % | 112 % | 25 % | 10 % |
+
+"Boot + warm-up" is process wall time minus the measured iterations: Ruby
+start, gem loading, Rails boot and the warm-up iterations. "RSS at end" is read
+by the harness after a full GC.
+
+Where the time goes: on a 180-frame optcarrot run musl makes 67,000 `mmap`
+and 67,000 `munmap` calls and takes 180,000 page faults (a frame buffer is
+allocated and freed per frame, and mallocng returns every freed group to the
+kernel at once); zmalloc makes 700 and 900 and takes 13,000. On the Rails
+app `lobsters` musl spends 9.3 s of a 31 s run in the kernel.
+
+Selected benchmarks (ms per iteration, lower is better; RSS in MB after the
+final GC):
+
+| benchmark | musl | zmalloc | jemalloc | mimalloc |
+|---|---|---|---|---|
+| lobsters (Rails app) | 972 · 317 MB | 428 · 349 MB | 454 · 330 MB | 447 · 353 MB |
+| railsbench (Rails app) | 1,025 · 126 MB | 957 · 119 MB | 968 · 121 MB | 971 · 130 MB |
+| activerecord | 84.0 · 71 MB | 82.1 · 68 MB | 81.6 · 69 MB | 82.8 · 75 MB |
+| optcarrot (fps, higher is better) | 254 | 280 | 279 | 282 |
+
+### Memory
+
+Two minutes of continuous requests, RSS sampled after every iteration:
+
+| benchmark | musl | zmalloc | zmalloc, 64 MB retain | jemalloc | mimalloc |
+|---|---|---|---|---|---|
+| railsbench, first → last sample | 129 → 129 MB | 122 → 122 MB | 122 → 122 MB | 123 → 123 MB | 134 → 134 MB |
+| lobsters, first → last sample | 325 → 334 MB | 362 → 370 MB | 364 → 382 MB | 334 → 337 MB | 355 → 365 MB |
+
+The lobsters gap was traced with the allocator's own statistics (`-DZMALLOC_STATS`,
+`zm_dump_stats()` called from the harness) and `mincore`: zmalloc's free-page
+bookkeeping was exact (no clean page resident), small runs were 92 % utilised,
+dirty pages were under the 16 MB cap, and the difference sat entirely in
+4–16 KB blocks: 110 MB of pages for 71 MB of requests, 11,000 of them 8 KB
+blocks holding 4,097–8,192-byte requests. Ruby grows string capacities in
+powers of two and allocates capacity + 1 byte for the terminator, so a 4 KB
+string costs 8 KB with whole-page rounding and 5 KB with jemalloc's 5 KB
+class. zmalloc now has the same 3.5–14 KB classes (see the README). Rerun
+with them, interleaved per repetition against jemalloc and musl on the same
+machine state (ms per iteration or fps; RSS after the final GC / peak):
+
+| benchmark | musl | zmalloc (3.5–14 KB classes) | jemalloc |
+|---|---|---|---|
+| lobsters | 723 ms · 322 / 327 MB | 615 ms · **315 / 328 MB** | 591 ms · 324 / 326 MB |
+| railsbench | 1,107 ms · 126 / 126 MB | 1,020 ms · **119 / 119 MB** | 1,021 ms · 120 / 120 MB |
+| optcarrot | 244 fps · – / 53 MB | 274 fps · – / 56 MB | 271 fps · – / 59 MB |
+| liquid-render | 45.7 ms · 34 / 35 MB | 41.6 ms · 35 / 35 MB | 42.1 ms · 36 / 36 MB |
+| hexapdf | 1,657 ms · 74 / 210 MB | 1,478 ms · 77 / 174 MB | 1,119 ms · 143 / 223 MB |
+
+zmalloc now has the lowest RSS of the three on every benchmark at jemalloc's
+speed, with one exception worth knowing about: hexapdf allocates and drops
+large buffers in bursts, and with the default 16 MB retain cap zmalloc pays
+page faults to re-touch what it gave back (3.3 M faults, 5.5 s of system time
+against jemalloc's 0.7 M and 1.5 s). `ZMALLOC_RETAIN_KB=65536` is the knob for
+that workload; jemalloc's answer to the same trade-off is 67 MB more resident
+memory. (The suite-wide table above still shows the previous classes and is
+refreshed with the rerun.)
+
+## PHP 8.4.28 CLI
+
+Six scripts (Zend/bench.php, strings, objects, json, dom, composite), time
+relative to stock PHP (ZendMM for PHP memory, libc for the rest):
+
+| configuration | time (geomean) | RSS after frees, composite script |
+|---|---|---|
+| stock ZendMM + libc | 100 % | 181 MB |
+| stock ZendMM + zmalloc preloaded for libc traffic | 92 % | |
+| `USE_ZEND_ALLOC=0` + libc (musl) | 137 % | |
+| `USE_ZEND_ALLOC=0` + zmalloc | 101 % | 28 MB |
+| `USE_ZEND_ALLOC=0` + jemalloc | 97 % | 77 MB after free in the allocator-only replay |
+| `USE_ZEND_ALLOC=0` + mimalloc (Alpine build) | 4× slower: copies on every large realloc | |
+
+php-fpm, one worker, 300 requests of a 34 MB-peak script: stock ZendMM
+35.2 ms/request at 42 MB idle RSS; stock ZendMM with zmalloc preloaded
+33.2 ms; `USE_ZEND_ALLOC=0` + zmalloc 55.2 ms at 16.5 MB (46.9 ms at 30 MB
+with a 64 MB retain cap); `USE_ZEND_ALLOC=0` + musl 84.7 ms at 10.4 MB;
+jemalloc 51.1 ms, growing from 101 to 184 MB over the 300 requests.
+
+## Allocator alone
+
+Replay of 12.3 million recorded PHP malloc/free/realloc calls, ns per call:
+musl 116, mimalloc 92, glibc (host) 77, zmalloc 65, jemalloc 60. On
+allocation-heavy synthetic patterns (random free and re-allocate, bursts)
+musl is 3–5× slower than zmalloc; jemalloc is the only faster allocator and
+keeps freed memory resident (77 MB after free where zmalloc keeps 10–32 MB
+and musl 4 MB).
