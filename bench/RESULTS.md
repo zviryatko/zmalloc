@@ -75,8 +75,10 @@ large buffers in bursts, and with the default 16 MB retain cap zmalloc pays
 page faults to re-touch what it gave back (3.3 M faults, 5.5 s of system time
 against jemalloc's 0.7 M and 1.5 s). `ZMALLOC_RETAIN_KB=65536` is the knob for
 that workload; jemalloc's answer to the same trade-off is 67 MB more resident
-memory. (The suite-wide table above still shows the previous classes and is
-refreshed with the rerun.)
+memory. The suite-wide table at the top was measured before the classes
+were added; a full rerun was started and stopped (machine clock-state drift
+over a two-hour run made rows measured at different times incomparable), so
+the interleaved table in this section is the reference for the final code.
 
 ## PHP 8.4.28 CLI
 

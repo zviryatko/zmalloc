@@ -177,11 +177,14 @@ Numbers from the development machine (Alpine 3.24 containers, Ryzen 7 PRO
 | same, process boot + warm-up | 100 % | 58 % | 60 % | 62 % |
 | same, RSS at end after a full GC (geomean) | 100 % | 103 % | 111 % | 117 % |
 | same, system time | 100 % | 24 % | 23 % | 25 % |
-| Rails app `lobsters`, ms per iteration | 972 | 428 | 454 | 447 |
+| Rails app `lobsters` after the 3.5–14 KB classes, ms per iteration · RSS | 723 · 322 MB | 615 · 315 MB | 591 · 324 MB | |
+| Rails app `railsbench`, same run | 1,107 · 126 MB | 1,020 · 119 MB | 1,021 · 120 MB | |
 | PHP 8.4 CLI with `USE_ZEND_ALLOC=0`, time vs stock ZendMM (geomean, 6 scripts) | +37 % | +1 % | | |
 | replay of 12.3 M recorded PHP malloc/free/realloc calls, ns per call | 116 | 65 | 60 | 92 |
 
-The Ruby difference is mostly the kernel: on a 180-frame optcarrot run musl
+The suite rows were measured before the 3.5–14 KB size classes were added
+(they changed memory, not speed: see [bench/RESULTS.md](bench/RESULTS.md) for
+the before/after and the investigation). The Ruby difference is mostly the kernel: on a 180-frame optcarrot run musl
 makes 67,000 `mmap` and 67,000 `munmap` calls and takes 180,000 page faults
 where zmalloc makes 700 and 900 and takes 13,000. Inside PHP, ZendMM itself
 stays faster per request than any general allocator because the request end
