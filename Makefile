@@ -12,7 +12,7 @@ B       ?= build
 
 LIB      = $(B)/libzmalloc.so
 LIBS     = $(LIB) $(B)/libzmalloc-stats.so $(B)/libzmalloc-debug.so
-TESTS    = conformance realloc align threads stress return_memory
+TESTS    = conformance realloc align threads stress return_memory double_free
 TEST_BINS   = $(TESTS:%=$(B)/tests/%)
 LINKED_BINS = $(TESTS:%=$(B)/tests/%-linked)
 

@@ -140,8 +140,10 @@ allocation and free.
 
 A memory-tight worker might run with `ZMALLOC_RETAIN_KB=4096`; a latency-tight
 one with `ZMALLOC_RETAIN_KB=65536 ZMALLOC_CACHE_CHUNKS=8`.
-`libzmalloc-debug.so` poisons freed memory and checks every `free` against
-the run's free list (double frees, interior pointers).
+Every build aborts on a double free of a small block: a freed slot holds a
+marker in its second word, and only a block that holds it is looked up in its
+run's free list. `libzmalloc-debug.so` also poisons freed memory and checks
+every `free` against the run's free list (interior pointers too).
 
 ## Tests
 
@@ -156,6 +158,7 @@ from the C standard, POSIX, and what musl, glibc and jemalloc actually do:
 | `align` | POSIX `posix_memalign` `EINVAL` cases; alignments 8 B … 4 MB with sizes 0 … 3 MB; `aligned_alloc`/`memalign` as glibc and musl implement them; aligned blocks are ordinary blocks (`realloc`, `free`, usable size) |
 | `threads` | 8 threads allocating concurrently; blocks freed by a thread other than the allocating one; `fork()` while other threads allocate, the child must be able to allocate (atfork handlers) |
 | `stress` | randomised malloc/calloc/realloc/aligned_alloc/free with content, zeroing, alignment and usable-size verification over all size tiers |
+| `double_free` | a block freed twice aborts, small or large, whatever else its run holds; a live block whose data matches the freed-slot marker frees normally |
 | `return_memory` | the zmalloc-specific property: RSS falls back to the retain cap after freeing 256 MB of page-tier blocks and after freeing one million small objects; `malloc_trim` releases the rest; a 40 MB block costs nothing after `free` |
 
 CI (`.github/workflows/ci.yml`) runs the suite inside Alpine 3.19, 3.21 and

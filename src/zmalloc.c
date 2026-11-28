@@ -169,6 +169,7 @@ static struct {
     int       lazy;            /* purged with MADV_FREE: a purged page may keep its data */
     int       print_stats;
     int       thp;             /* ZM_THP=1: madvise(MADV_HUGEPAGE) on chunks and huge blocks */
+    uintptr_t key;             /* second word of a freed small slot: a double free check */
     size_t    retain_pages;
     size_t    purge_next;      /* do not try purging again before dirty_pages reaches this */
     unsigned  cache_chunks;
@@ -574,6 +575,7 @@ static void *zm_alloc_small(unsigned bin)
         p = (char *)zm_run_addr(pg) + pg->bump;
         pg->bump += bi->size;
     }
+    ((uintptr_t *)p)[1] = 0;   /* not the double free key, whatever the slot held */
     pg->used++;
 
     if (UNLIKELY(!pg->free && pg->bump >= bi->limit)) {
@@ -591,6 +593,8 @@ static void *zm_alloc_small(unsigned bin)
 static void zm_free_small(zm_chunk *c, zm_page *pg, unsigned idx, void *p)
 {
     unsigned bin = pg->bin;
+    /* A run with no live object (the bin's kept run) cannot hold p. */
+    if (UNLIKELY(pg->used == 0)) zm_fatal("free(): double free");
 #ifdef ZMALLOC_DEBUG
     {
         size_t off = (char *)p - (char *)zm_page_addr(c, idx);
@@ -601,7 +605,17 @@ static void zm_free_small(zm_chunk *c, zm_page *pg, unsigned idx, void *p)
         memset(p, 0xdd, zm_bins[bin].size);
     }
 #endif
+    /* A freed slot holds the key in its second word.  A slot that holds it is
+       a double free, or a live object whose data happens to match: the run's
+       free list decides.  The walk is bounded, so a list broken by a write
+       after free cannot loop. */
+    if (UNLIKELY(((uintptr_t *)p)[1] == H.key)) {
+        unsigned n = zm_bins[bin].count;
+        for (void *q = pg->free; q && n; q = *(void **)q, n--)
+            if (q == p) zm_fatal("free(): double free");
+    }
     *(void **)p = pg->free;
+    ((uintptr_t *)p)[1] = H.key;
     pg->free = p;
 
     if (--pg->used == 0) {
@@ -906,6 +920,8 @@ static void zm_init(void)
     if (sysconf(_SC_PAGESIZE) != (long)ZM_PAGE_SIZE) H.madv = 0;
     H.print_stats = zm_env_long("ZMALLOC_STATS", 0) != 0;
     H.thp = zm_env_long("ZMALLOC_THP", 0) != 0;
+    /* not a secret: a match only starts the free list walk that confirms it */
+    H.key = (((uintptr_t)&H ^ (uintptr_t)0x7a6d616c6c6f63ull) * (uintptr_t)0x9e3779b97f4a7c15ull) | 1;
     H.init = 1;
 }
 
