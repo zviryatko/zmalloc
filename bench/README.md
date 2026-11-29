@@ -32,6 +32,23 @@ directory with its gems installed, using yjit-bench's own harness and reporting
 the median iteration time after warm-up. Ruby runs with `--yjit`; `YJIT=0`
 turns it off.
 
+## Drupal (php-fpm)
+
+```sh
+docker build -f bench/drupal/Dockerfile -t zmalloc-bench-drupal .
+docker run --rm --cap-add SYS_PTRACE zmalloc-bench-drupal > drupal.txt   # 3 rounds, 1000 requests, 4 clients
+python3 bench/drupal/summarize.py drupal.txt
+```
+
+Drupal 11 with SQLite and 200 articles behind nginx and 4 static php-fpm
+workers; page caches are uninstalled so every request runs PHP. Each round
+starts php-fpm once per configuration, warms it, then runs ApacheBench against
+the front page, an article and a tag listing, and reads the workers' RSS and
+PSS. Configurations: `zendmm`, `zendmm+zmalloc`, and `USE_ZEND_ALLOC=0` with
+libc, zmalloc, jemalloc, mimalloc; a `T` suffix adds `USE_TRACKED_ALLOC=1`
+(without it PHP leaks every object still alive at request end, see the README),
+`zmallocT4` sets `ZMALLOC_RETAIN_KB=4096`. Pick them with `-e CONFIGS="..."`.
+
 ## In Docker (Alpine, from the repository root)
 
 ```sh

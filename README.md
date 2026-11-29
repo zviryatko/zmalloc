@@ -145,6 +145,45 @@ marker in its second word, and only a block that holds it is looked up in its
 run's free list. `libzmalloc-debug.so` also poisons freed memory and checks
 every `free` against the run's free list (interior pointers too).
 
+## PHP-FPM
+
+Two ways to use zmalloc under PHP-FPM, measured on Drupal 11 (Alpine 3.24,
+PHP 8.4, SQLite, 4 workers, page caches off; `bench/drupal/`):
+
+| set-up | req/s vs stock | worker memory (PSS, 4 workers) |
+|---|---|---|
+| stock PHP: ZendMM + musl | 100 % | 63 MB |
+| **ZendMM + zmalloc preloaded** | **107 %** | 68 MB |
+| `USE_ZEND_ALLOC=0` + zmalloc + `USE_TRACKED_ALLOC=1` | 90 % | 89 MB |
+| same with `ZMALLOC_RETAIN_KB=4096` | 85 % | 57 MB |
+| `USE_ZEND_ALLOC=0` + musl + `USE_TRACKED_ALLOC=1` | 68 % | 51 MB |
+
+**Keep ZendMM and preload zmalloc** (`LD_PRELOAD` only). The gain comes from
+the libraries next to PHP that call `malloc` themselves: on this site SQLite
+takes about 100 page faults and 13 extra `mmap`/`munmap` pairs per request under
+musl, which returns freed groups to the kernel at once; with zmalloc it takes
+none.
+
+**`USE_ZEND_ALLOC=0` needs `USE_TRACKED_ALLOC=1` and `report_memleaks=0`**
+under any allocator, musl's included. At request end PHP frees the contents of
+objects that are still alive (Drupal's service container keeps cycles) but not
+the objects themselves, and relies on ZendMM discarding its whole heap. Without
+ZendMM that memory is never freed: about 260 KB per Drupal request, 980 MB
+across 4 workers after 3,000 requests. The tracked allocator frees what is left
+at the end of each request, and only does so when `report_memleaks` is off:
+
+```sh
+USE_ZEND_ALLOC=0 USE_TRACKED_ALLOC=1 LD_PRELOAD=/usr/local/lib/libzmalloc.so \
+    php-fpm -d report_memleaks=0
+```
+
+ZendMM stays ahead of every general `malloc` here: its `efree` pushes the block
+on a free list with no lock and no bookkeeping, and at request end PHP skips
+freeing objects one by one and resets the heap. The 10 % gap between stock
+ZendMM and zmalloc + tracking splits into the tracked allocator's hash table
+(about 2 ms per request), zmalloc's per-call cost (lock, per-run counts that let
+it return memory), and the full shutdown.
+
 ## Tests
 
 `make test` runs each test under `LD_PRELOAD` with the release and the debug
@@ -170,7 +209,8 @@ glibc, and builds with `-Werror` and UBSan.
 `bench/php.sh` and `bench/ruby.sh` compare zmalloc with the system allocator,
 jemalloc and mimalloc on PHP CLI scripts and on optcarrot plus Shopify's
 yjit-bench; `bench/Dockerfile.php` and `bench/Dockerfile.ruby` build Alpine
-images with everything installed. See [bench/README.md](bench/README.md);
+images with everything installed, and `bench/drupal/` runs a Drupal 11 site
+on nginx + php-fpm. See [bench/README.md](bench/README.md);
 the measured tables, including the memory comparison and how the lobsters
 RSS gap was traced, are in [bench/RESULTS.md](bench/RESULTS.md).
 
@@ -187,6 +227,7 @@ Numbers from the development machine (Alpine 3.24 containers, Ryzen 7 PRO
 | Rails app `railsbench`, same run | 1,107 · 126 MB | 1,020 · 119 MB | 1,021 · 120 MB | |
 | PHP 8.4 CLI with `USE_ZEND_ALLOC=0`, time vs stock ZendMM (geomean, 6 scripts) | +37 % | +1 % | | |
 | replay of 12.3 M recorded PHP malloc/free/realloc calls, ns per call | 116 | 65 | 60 | 92 |
+| Drupal 11 on php-fpm, `USE_ZEND_ALLOC=0` + tracked alloc, req/s vs stock ZendMM | 68 % | 90 % | 90 % | 77 % |
 
 The suite rows were measured before the 3.5–14 KB size classes were added
 (they changed memory, not speed: see [bench/RESULTS.md](bench/RESULTS.md) for
@@ -195,8 +236,9 @@ makes 67,000 `mmap` and 67,000 `munmap` calls and takes 180,000 page faults
 where zmalloc makes 700 and 900 and takes 13,000. Inside PHP, ZendMM itself
 stays faster per request than any general allocator because the request end
 tells it when everything is garbage; zmalloc's place there is the libc traffic
-next to it (extensions, libxml, OpenSSL: preloading it under stock ZendMM gave
-−8 % per php-fpm request) and `USE_ZEND_ALLOC=0` set-ups.
+next to it (extensions, libxml, OpenSSL, SQLite: preloading it under stock
+ZendMM gave −8 % per php-fpm request on the test scripts and +7 % req/s on
+Drupal) and `USE_ZEND_ALLOC=0` set-ups (see [PHP-FPM](#php-fpm)).
 
 ## Limits
 

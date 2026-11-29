@@ -100,6 +100,58 @@ php-fpm, one worker, 300 requests of a 34 MB-peak script: stock ZendMM
 with a 64 MB retain cap); `USE_ZEND_ALLOC=0` + musl 84.7 ms at 10.4 MB;
 jemalloc 51.1 ms, growing from 101 to 184 MB over the 300 requests.
 
+## Drupal 11 on php-fpm (2026-11-29)
+
+`bench/drupal/`: Drupal 11.4 with SQLite and 200 articles, page caches off,
+nginx and 4 static php-fpm workers (PHP 8.4.28, Alpine 3.24), ApacheBench with
+4 clients, 1,000 requests each on the front page, an article and a tag listing,
+all configurations interleaved over 3 rounds (per-round spread 1–2 %). PSS is
+summed over the 4 workers after all 3,000 requests, idle.
+
+| configuration | req/s (mean of 3 pages) | vs stock | p99 | PSS |
+|---|---|---|---|---|
+| stock ZendMM + musl | 100.8 | 100 % | 48 ms | 63 MB |
+| **stock ZendMM + zmalloc preloaded** | **107.4** | **107 %** | 46 ms | 68 MB |
+| `USE_ZEND_ALLOC=0` + `USE_TRACKED_ALLOC=1` + musl | 68.5 | 68 % | 68 ms | 51 MB |
+| same + zmalloc | 90.6 | 90 % | 53 ms | 89 MB |
+| same + zmalloc, `ZMALLOC_RETAIN_KB=4096` | 85.7 | 85 % | 56 ms | 57 MB |
+| same + jemalloc | 90.3 | 90 % | 53 ms | 76 MB |
+| same + mimalloc | 77.9 | 77 % | 60 ms | 97 MB |
+| `USE_ZEND_ALLOC=0` + musl, no tracking | 70.8 | 70 % | 66 ms | 891 MB, growing |
+| `USE_ZEND_ALLOC=0` + zmalloc, no tracking | 93.0 | 92 % | 51 ms | 982 MB, growing |
+
+The leak without tracking is PHP's: `zend_objects_store_free_object_storage()`
+runs the free handler of every object still alive at request end but leaves
+the object's own block allocated ("so they show up as leaks"); ZendMM's heap
+reset reclaims it, a libc heap never does. Valgrind on `php-cgi -T 4` lists
+only `zend_objects_new` / closures / unserialized objects and their property
+tables. `USE_TRACKED_ALLOC=1` frees all remaining blocks at request end, but
+only when `report_memleaks=0`.
+
+Where the time goes, one worker, perf at 3 kHz, per request of the article page:
+
+| | stock ZendMM | ZendMM + zmalloc | zmalloc + tracking |
+|---|---|---|---|
+| ms per request | 33.5 | 29.9 | 35.9 |
+| user / system ms | 23.0 / 9.8 | 21.4 / 7.9 | 27.0 / 8.2 |
+| minor page faults | 570 | 39 | 39 |
+| `munmap` calls | 21 | 8 | 8 |
+
+- ZendMM + zmalloc vs stock: SQLite's own `malloc` traffic. Under musl,
+  freed groups go back to the kernel, so SQLite page-cache and statement
+  buffers are faulted in again on the next query (about 100 faults per request
+  inside `sqlite3_step`). The 8 `munmap` left in both are PHP Fiber stacks.
+- zmalloc + tracking vs ZendMM + zmalloc (6 ms): the tracked allocator's hash
+  insert/delete per call and its sweep, about 2.2 ms; zmalloc's `malloc`/`free`
+  through the PLT, lock and per-run bookkeeping, about 1.4 ms against ZendMM's
+  0.6 ms for the same calls; the full executor shutdown that ZendMM's fast
+  shutdown skips, about 0.4 ms.
+- About a third of every configuration's time is the kernel resolving paths:
+  SQLite checks for a hot journal with `access()` on every read lock (450 per
+  request) and opcache stats the files, through overlayfs, btrfs and SELinux
+  on this machine. It is the same for all allocators and dilutes the
+  differences above.
+
 ## Allocator alone
 
 Replay of 12.3 million recorded PHP malloc/free/realloc calls, ns per call:
