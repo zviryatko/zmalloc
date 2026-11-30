@@ -147,42 +147,49 @@ every `free` against the run's free list (interior pointers too).
 
 ## PHP-FPM
 
-Two ways to use zmalloc under PHP-FPM, measured on Drupal 11 (Alpine 3.24,
-PHP 8.4, SQLite, 4 workers, page caches off; `bench/drupal/`):
+Measured on Drupal 11 with the `demo_umami` profile (Alpine 3.24, PHP 8.4,
+Apache event MPM + `mod_proxy_fcgi`, MariaDB in a second container, 4 workers,
+page cache off; `bench/drupal/`). Speed is against PHP built from source with
+ZendMM:
 
-| set-up | req/s vs stock | worker memory (PSS, 4 workers) |
-|---|---|---|
-| stock PHP: ZendMM + musl | 100 % | 63 MB |
-| **ZendMM + zmalloc preloaded** | **107 %** | 68 MB |
-| `USE_ZEND_ALLOC=0` + zmalloc + `USE_TRACKED_ALLOC=1` | 90 % | 89 MB |
-| same with `ZMALLOC_RETAIN_KB=4096` | 85 % | 57 MB |
-| `USE_ZEND_ALLOC=0` + musl + `USE_TRACKED_ALLOC=1` | 68 % | 51 MB |
+| set-up | req/s | faults/req | worker memory (PSS, 4 workers) |
+|---|---|---|---|
+| ZendMM + musl | 100 % | 39 | 70 MB |
+| **ZendMM + zmalloc preloaded** | **100 %** (108 % on SQLite) | 37 | 69 MB |
+| **zmalloc request heap, 16 MB kept** | **97 %** (104 % on SQLite) | 35 | 73 MB |
+| zmalloc request heap, 8 MB kept | 93 % | 478 | 64 MB |
+| zmalloc request heap, 4 MB kept | 91 % | 711 | 52 MB |
+| `USE_ZEND_ALLOC=0` + zmalloc | 89 % | 43 | 87 MB |
+| `USE_ZEND_ALLOC=0` + jemalloc | 89 % | 40 | 79 MB |
+| `USE_ZEND_ALLOC=0` + mimalloc | 74 % | 35 | 102 MB |
+| `USE_ZEND_ALLOC=0` + musl | 64 % | 2,602 | 44 MB |
 
-**Keep ZendMM and preload zmalloc** (`LD_PRELOAD` only). The gain comes from
-the libraries next to PHP that call `malloc` themselves: on this site SQLite
-takes about 100 page faults and 13 extra `mmap`/`munmap` pairs per request under
-musl, which returns freed groups to the kernel at once; with zmalloc it takes
-none.
+**Keep ZendMM and preload zmalloc** (`LD_PRELOAD` only) when PHP cannot be
+patched. The gain comes from the libraries next to PHP that call `malloc`
+themselves: SQLite takes about 700 page faults per request under musl, which
+returns freed groups to the kernel at once; with zmalloc it takes almost none.
+With the database in another process there is little to gain.
 
-**`USE_ZEND_ALLOC=0` needs `USE_TRACKED_ALLOC=1` and `report_memleaks=0`**
-under any allocator, musl's included. At request end PHP frees the contents of
-objects that are still alive (Drupal's service container keeps cycles) but not
-the objects themselves, and relies on ZendMM discarding its whole heap. Without
-ZendMM that memory is never freed: about 260 KB per Drupal request, 980 MB
-across 4 workers after 3,000 requests. The tracked allocator frees what is left
-at the end of each request, and only does so when `report_memleaks` is off:
+**The request heap** replaces ZendMM with a second zmalloc heap that holds only
+request memory. At request end PHP resets it in one call instead of freeing
+blocks one by one, so shutdown costs what ZendMM's does. `ZMALLOC_HEAP_KEEP_KB`
+sets how much of it stays mapped between requests (default 4096): enough for a
+whole request removes the page faults, less trades speed for memory. It needs
+`bench/drupal/php-zmalloc-heap.patch`, which looks the heap up at start-up and
+uses it when ZendMM is off; `USE_ZMALLOC_HEAP=0` turns it off:
 
 ```sh
-USE_ZEND_ALLOC=0 USE_TRACKED_ALLOC=1 LD_PRELOAD=/usr/local/lib/libzmalloc.so \
-    php-fpm -d report_memleaks=0
+USE_ZEND_ALLOC=0 ZMALLOC_HEAP_KEEP_KB=16384 \
+    LD_PRELOAD=/usr/local/lib/libzmalloc.so php-fpm
 ```
 
-ZendMM stays ahead of every general `malloc` here: its `efree` pushes the block
-on a free list with no lock and no bookkeeping, and at request end PHP skips
-freeing objects one by one and resets the heap. The 10 % gap between stock
-ZendMM and zmalloc + tracking splits into the tracked allocator's hash table
-(about 2 ms per request), zmalloc's per-call cost (lock, per-run counts that let
-it return memory), and the full shutdown.
+**`USE_ZEND_ALLOC=0` leaks without a patch**, under any allocator. At request end
+PHP frees the contents of objects that are still alive (Drupal's service
+container keeps cycles) but not the objects themselves, and relies on ZendMM
+discarding its whole heap: about 300 KB per Drupal request.
+`bench/drupal/php-free-leftover-objects.patch` frees them. On an unpatched PHP,
+`USE_TRACKED_ALLOC=1` with `report_memleaks=0` does the same at the cost of a
+hash table insert per allocation (about 10 % of req/s).
 
 ## Tests
 
