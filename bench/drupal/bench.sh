@@ -5,7 +5,7 @@
 # Needs --cap-add SYS_PTRACE (smaps_rollup of the workers).  CPUs: fpm 2-5, nginx and ab 8-11.
 # A config ending in F or H runs /opt/php (the two patches in this directory) instead of Alpine's
 # php-fpm84.  F: emalloc goes to malloc (zmalloc's request heap off).  H: zmalloc's request heap,
-# dropped at request end; H4/H16 = ZMALLOC_HEAP_KEEP_KB 4096/16384.
+# dropped at request end, keeping what requests use on average.
 ROUNDS=${1:-3}; N=${2:-2000}; C=${3:-4}
 export FPM_CHILDREN=${FPM_CHILDREN:-4}
 ZM=/usr/lib/libzmalloc.so
@@ -14,12 +14,14 @@ MI=$(ls /usr/lib/libmimalloc.so.[0-9]* | head -1)
 URLS=${URLS:-$(cat /bench/urls 2>/dev/null || echo "/ /node/7 /taxonomy/term/3")}
 # libc/zmalloc/jemalloc/mimalloc without T or F leak every object alive at request end (see README)
 CONFIGS=${CONFIGS:-"zendmm zendmmF zmallocF zmalloc4F zmallocH zmallocH16 jemallocF zmallocT"}
-# zmallocH[KEEP][N]: request heap keeping KEEP MB at reset (4 if absent); N = no purging
-# during a request (ZMALLOC_RETAIN_KB=1 GB), memory goes back only at the reset
+# zmallocH[CAP][N][L]: request heap; CAP = ZMALLOC_HEAP_KEEP_KB in MB (no cap if absent);
+# N = no purging during a request (ZMALLOC_RETAIN_KB=1 GB); L = purge with MADV_FREE
 cfg_env() { case $1 in
   *F) echo "USE_ZMALLOC_HEAP=0 $(cfg_env ${1%F})";;
-  zmallocH*) k=${1#zmallocH}; n=; case $k in *N) n="ZMALLOC_RETAIN_KB=1048576"; k=${k%N};; esac
-              echo "USE_ZEND_ALLOC=0 LD_PRELOAD=$ZM ZMALLOC_HEAP_KEEP_KB=$(( ${k:-4} * 1024 )) $n";;
+  zmallocH*) k=${1#zmallocH}; e="USE_ZEND_ALLOC=0 LD_PRELOAD=$ZM"
+              case $k in *L) e="$e ZMALLOC_MADV=free"; k=${k%L};; esac
+              case $k in *N) e="$e ZMALLOC_RETAIN_KB=1048576"; k=${k%N};; esac
+              [ -n "$k" ] && e="$e ZMALLOC_HEAP_KEEP_KB=$((k * 1024))"; echo "$e";;
   zendmm) echo "X=1";; zendmm+zmalloc) echo "LD_PRELOAD=$ZM";;
   libc) echo "USE_ZEND_ALLOC=0";; zmalloc) echo "USE_ZEND_ALLOC=0 LD_PRELOAD=$ZM";;
   jemalloc) echo "USE_ZEND_ALLOC=0 LD_PRELOAD=$JE";; mimalloc) echo "USE_ZEND_ALLOC=0 LD_PRELOAD=$MI";;

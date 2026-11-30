@@ -172,15 +172,19 @@ With the database in another process there is little to gain.
 
 **The request heap** replaces ZendMM with a second zmalloc heap that holds only
 request memory. At request end PHP resets it in one call instead of freeing
-blocks one by one, so shutdown costs what ZendMM's does. `ZMALLOC_HEAP_KEEP_KB`
-sets how much of it stays mapped between requests (default 4096): enough for a
-whole request removes the page faults, less trades speed for memory. It needs
+blocks one by one, so shutdown costs what ZendMM's does. Like ZendMM, the reset
+keeps as many 2 MB chunks mapped as requests use at their peak, on average, so
+the next request reuses them without page faults or syscalls; after a large
+request the extra chunks go within a few requests. `ZMALLOC_HEAP_KEEP_KB` caps
+what is kept, trading speed for memory, and `ZMALLOC_MADV=free` lets the kernel
+take the memory over the cap only when it needs it. The heap takes no lock:
+PHP's request memory belongs to one thread (build zmalloc with
+`-DZMALLOC_HEAP_LOCKED` for ZTS PHP). It needs
 `bench/drupal/php-zmalloc-heap.patch`, which looks the heap up at start-up and
 uses it when ZendMM is off; `USE_ZMALLOC_HEAP=0` turns it off:
 
 ```sh
-USE_ZEND_ALLOC=0 ZMALLOC_HEAP_KEEP_KB=16384 \
-    LD_PRELOAD=/usr/local/lib/libzmalloc.so php-fpm
+USE_ZEND_ALLOC=0 LD_PRELOAD=/usr/local/lib/libzmalloc.so php-fpm
 ```
 
 **`USE_ZEND_ALLOC=0` leaks without a patch**, under any allocator. At request end

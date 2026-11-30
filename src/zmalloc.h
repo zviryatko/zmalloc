@@ -2,9 +2,13 @@
  * lives exactly as long as one request.  Blocks from it must be freed with
  * zmalloc_heap_free (or left to the reset), never with free().
  *
- *   zmalloc_heap_reset()  frees every block at once; keeps the first chunks
- *                         holding ZMALLOC_HEAP_KEEP_KB (4096) resident for
- *                         the next request and unmaps the rest.
+ *   zmalloc_heap_reset()  frees every block at once; keeps as many chunks
+ *                         resident as requests use at their peak, on average
+ *                         (ZendMM's rule), at most ZMALLOC_HEAP_KEEP_KB if set,
+ *                         and unmaps the rest.
+ *
+ * The heap takes no lock: use it from one thread, or build with
+ * -DZMALLOC_HEAP_LOCKED.
  *
  * The functions are exported by libzmalloc.so; look them up with dlsym() to
  * use them only when zmalloc is loaded. */
