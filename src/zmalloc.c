@@ -60,6 +60,22 @@
 #endif
 
 #define ZM_EXPORT   __attribute__((visibility("default")))
+
+#ifdef ZMALLOC_REQUEST_HEAP
+/* zmalloc-heap.c builds this file a second time as a separate heap with its
+   own chunks, lock and state, under these names (see zmalloc.h) */
+#define malloc             zmalloc_heap_malloc
+#define free               zmalloc_heap_free
+#define calloc             zmalloc_heap_calloc
+#define realloc            zmalloc_heap_realloc
+#define aligned_alloc      zmalloc_heap_aligned_alloc
+#define memalign           zmalloc_heap_memalign
+#define posix_memalign     zmalloc_heap_posix_memalign
+#define malloc_usable_size zmalloc_heap_usable_size
+#define malloc_trim        zmalloc_heap_trim
+#define zm_dump_stats      zmalloc_heap_dump_stats
+#define zm_resident_kb     zmalloc_heap_resident_kb
+#endif
 #define LIKELY(x)   __builtin_expect(!!(x), 1)
 #define UNLIKELY(x) __builtin_expect(!!(x), 0)
 
@@ -72,7 +88,11 @@
 #define ZM_MAX_SMALL    14336u
 #define ZM_MAX_LARGE    ((size_t)ZM_USABLE_PAGES * ZM_PAGE_SIZE)     /* 2076672 */
 #define ZM_NBINS        35
+#ifdef ZMALLOC_REQUEST_HEAP
+#define ZM_MAGIC        0x5a4d5248u                                  /* "ZMRH": a free() of it fails */
+#else
 #define ZM_MAGIC        0x5a4d4d32u                                  /* "ZMM2" */
+#endif
 #define ZM_HUGE_BIN     1                                            /* 32 B bin for huge-block records */
 
 /* ---------------------------------------------------------------- bins */
@@ -171,6 +191,7 @@ static struct {
     int       thp;             /* ZM_THP=1: madvise(MADV_HUGEPAGE) on chunks and huge blocks */
     uintptr_t key;             /* second word of a freed small slot: a double free check */
     size_t    retain_pages;
+    size_t    keep_pages;      /* request heap: resident pages kept by zmalloc_heap_reset() */
     size_t    purge_next;      /* do not try purging again before dirty_pages reaches this */
     unsigned  cache_chunks;
     unsigned  chunks_count;
@@ -905,6 +926,13 @@ static void zm_init(void)
     H.purge_next = H.retain_pages;
     long cc = zm_env_long("ZMALLOC_CACHE_CHUNKS", 1);
     H.cache_chunks = cc <= 0 ? 0 : (unsigned)cc;
+#ifdef ZMALLOC_REQUEST_HEAP
+    kb = zm_env_long("ZMALLOC_HEAP_KEEP_KB", 4096);
+    H.keep_pages = kb <= 0 ? 0 : (size_t)kb * 1024 / ZM_PAGE_SIZE;
+    /* the chunks the reset keeps must survive emptying during a request */
+    unsigned keep_chunks = (unsigned)((H.keep_pages + ZM_USABLE_PAGES - 1) / ZM_USABLE_PAGES);
+    if (H.cache_chunks < keep_chunks) H.cache_chunks = keep_chunks;
+#endif
     H.madv = MADV_DONTNEED;
     const char *m = getenv("ZMALLOC_MADV");
     if (m) {
@@ -1193,3 +1221,64 @@ ZM_EXPORT int malloc_trim(size_t pad)
     zm_unlock();
     return 1;
 }
+
+#ifdef ZMALLOC_REQUEST_HEAP
+/* Free every block of the heap at once.  The oldest chunks that hold up to
+   ZMALLOC_HEAP_KEEP_KB stay mapped with their pages resident (the next request
+   reuses them without faults); later chunks and huge blocks are unmapped, and
+   resident pages over the cap are purged.  Costs one pass over the page
+   records of each kept chunk, whatever the number of blocks. */
+ZM_EXPORT void zmalloc_heap_reset(void)
+{
+    zm_lock();
+    if (!H.init) { zm_unlock(); return; }
+    for (struct zm_huge *h = H.huge; h; h = h->next)   /* records live in chunks: read before wiping */
+        munmap(h->ptr, h->size);
+    H.huge = NULL;
+    memset(H.avail, 0, sizeof H.avail);
+
+    unsigned keep_chunks = (unsigned)((H.keep_pages + ZM_USABLE_PAGES - 1) / ZM_USABLE_PAGES);
+    if (!keep_chunks) keep_chunks = 1;
+    zm_chunk *c = H.chunks;
+    H.chunks = H.chunks_tail = H.achunks = H.achunks_tail = NULL;
+    H.chunks_count = H.empty_chunks = 0;
+    H.dirty_pages = 0;
+    const uint64_t hdr = (1ull << ZM_HDR_PAGES) - 1;
+    while (c) {
+        zm_chunk *next = c->hdr.next;
+        if (H.chunks_count >= keep_chunks) {
+            ST_INC(chunks_unmapped);
+            munmap(c, ZM_CHUNK_SIZE);
+            c = next;
+            continue;
+        }
+        unsigned dirty = 0;
+        for (unsigned w = 0; w < ZM_PAGES / 64; w++) {
+            uint64_t d = c->hdr.dirty_map[w] | c->hdr.used_map[w];   /* every touched page is resident */
+            if (w == 0) d &= ~hdr;
+            c->hdr.dirty_map[w] = d;
+            c->hdr.used_map[w] = w == 0 ? hdr : 0;
+            dirty += (unsigned)__builtin_popcountll(d);
+        }
+        memset(c->pages + ZM_HDR_PAGES, 0, (ZM_PAGES - ZM_HDR_PAGES) * sizeof(zm_page));
+        c->hdr.free_pages = ZM_USABLE_PAGES;
+        c->hdr.dirty_pages = dirty;
+        c->hdr.flags = CH_EMPTY_COUNTED;
+        c->hdr.next = NULL;
+        c->hdr.prev = H.chunks_tail;
+        if (H.chunks_tail) H.chunks_tail->hdr.next = c; else H.chunks = c;
+        H.chunks_tail = c;
+        zm_avail_add(c);
+        H.chunks_count++;
+        H.empty_chunks++;
+        H.dirty_pages += dirty;
+        c = next;
+    }
+    if (H.madv && H.dirty_pages > H.keep_pages) {
+        zm_purge_empty_chunks(H.keep_pages);
+        zm_purge_pass(H.keep_pages, 1);
+    }
+    H.purge_next = H.retain_pages;
+    zm_unlock();
+}
+#endif

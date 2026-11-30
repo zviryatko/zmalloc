@@ -12,7 +12,7 @@ B       ?= build
 
 LIB      = $(B)/libzmalloc.so
 LIBS     = $(LIB) $(B)/libzmalloc-stats.so $(B)/libzmalloc-debug.so
-TESTS    = conformance realloc align threads stress return_memory double_free
+TESTS    = conformance realloc align threads stress return_memory double_free heap
 TEST_BINS   = $(TESTS:%=$(B)/tests/%)
 LINKED_BINS = $(TESTS:%=$(B)/tests/%-linked)
 
@@ -21,20 +21,22 @@ all: $(LIBS)
 $(B) $(B)/tests:
 	mkdir -p $@
 
-$(LIB): src/zmalloc.c | $(B)
-	$(CC) $(CFLAGS) -shared -fPIC -fvisibility=hidden -o $@ $< -lpthread
+SRCS     = src/zmalloc.c src/zmalloc-heap.c
 
-$(B)/libzmalloc-stats.so: src/zmalloc.c | $(B)
-	$(CC) $(CFLAGS) -DZMALLOC_STATS -shared -fPIC -fvisibility=hidden -o $@ $< -lpthread
+$(LIB): $(SRCS) | $(B)
+	$(CC) $(CFLAGS) -shared -fPIC -fvisibility=hidden -o $@ $(SRCS) -lpthread
 
-$(B)/libzmalloc-debug.so: src/zmalloc.c | $(B)
-	$(CC) -O1 -g -Wall -Wextra -DZMALLOC_DEBUG -DZMALLOC_STATS -shared -fPIC -fvisibility=hidden -o $@ $< -lpthread
+$(B)/libzmalloc-stats.so: $(SRCS) | $(B)
+	$(CC) $(CFLAGS) -DZMALLOC_STATS -shared -fPIC -fvisibility=hidden -o $@ $(SRCS) -lpthread
+
+$(B)/libzmalloc-debug.so: $(SRCS) | $(B)
+	$(CC) -O1 -g -Wall -Wextra -DZMALLOC_DEBUG -DZMALLOC_STATS -shared -fPIC -fvisibility=hidden -o $@ $(SRCS) -lpthread
 
 $(B)/tests/%: tests/%.c tests/test.h | $(B)/tests
 	$(CC) $(CFLAGS) -o $@ $< -lpthread -ldl
 
-$(B)/tests/%-linked: tests/%.c src/zmalloc.c tests/test.h | $(B)/tests
-	$(CC) $(CFLAGS) -o $@ tests/$*.c src/zmalloc.c -lpthread -ldl
+$(B)/tests/%-linked: tests/%.c $(SRCS) tests/test.h | $(B)/tests
+	$(CC) $(CFLAGS) -o $@ tests/$*.c $(SRCS) -lpthread -ldl
 
 test: $(LIB) $(B)/libzmalloc-debug.so $(TEST_BINS)
 	tests/run.sh $(LIB) $(TEST_BINS)
