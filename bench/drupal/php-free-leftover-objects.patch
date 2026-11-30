@@ -1,0 +1,28 @@
+--- a/Zend/zend_objects_API.c
++++ b/Zend/zend_objects_API.c
+@@ -36,6 +36,25 @@
+ 
+ ZEND_API void ZEND_FASTCALL zend_objects_store_destroy(zend_objects_store *objects)
+ {
++#if !ZEND_DEBUG
++	/* zend_objects_store_free_object_storage() freed the contents of the
++	 * objects still alive at shutdown (cycles the GC never collected) but
++	 * not the objects themselves.  ZendMM drops them with the heap; any
++	 * other allocator would keep them for the life of the process. */
++	if (!is_zend_mm() && objects->object_buckets) {
++		zend_object **obj_ptr = objects->object_buckets + objects->top;
++		zend_object **end = objects->object_buckets + 1;
++
++		while (obj_ptr > end) {
++			zend_object *obj = *--obj_ptr;
++
++			if (IS_OBJ_VALID(obj) && (OBJ_FLAGS(obj) & IS_OBJ_FREE_CALLED)) {
++				GC_REMOVE_FROM_BUFFER(obj);
++				efree((char *) obj - obj->handlers->offset);
++			}
++		}
++	}
++#endif
+ 	efree(objects->object_buckets);
+ 	objects->object_buckets = NULL;
+ }

@@ -1,0 +1,114 @@
+--- a/Zend/zend_alloc.c
++++ b/Zend/zend_alloc.c
+@@ -2532,6 +2532,10 @@
+ static void tracked_free_all(zend_mm_heap *heap);
+ #endif
+ 
++#if ZEND_MM_CUSTOM
++static void *zend_zm_heap_malloc(size_t len ZEND_FILE_LINE_DC ZEND_FILE_LINE_ORIG_DC);
++#endif
++
+ ZEND_API void zend_mm_shutdown(zend_mm_heap *heap, bool full, bool silent)
+ {
+ 	zend_mm_chunk *p;
+@@ -2559,6 +2563,10 @@
+ 
+ 		void (*shutdown)(bool, bool) = heap->custom_heap._shutdown;
+ 
++		if (full && heap->custom_heap._malloc == zend_zm_heap_malloc) {
++			/* the heap struct itself came from malloc() */
++			heap->custom_heap._free = __zend_free;
++		}
+ 		if (full) {
+ 			heap->custom_heap._free(heap ZEND_FILE_LINE_CC ZEND_FILE_LINE_EMPTY_CC);
+ 		}
+@@ -2727,7 +2735,9 @@
+ ZEND_API bool is_zend_mm(void)
+ {
+ #if ZEND_MM_CUSTOM
+-	return !AG(mm_heap)->use_custom_heap;
++	/* zmalloc's request heap is dropped whole at request end, like ZendMM's */
++	return !AG(mm_heap)->use_custom_heap
++		|| AG(mm_heap)->custom_heap._malloc == zend_zm_heap_malloc;
+ #else
+ 	return 1;
+ #endif
+@@ -3373,6 +3383,64 @@
+ }
+ #endif
+ 
++#if ZEND_MM_CUSTOM
++/* zmalloc's request heap: with USE_ZEND_ALLOC=0 and libzmalloc.so loaded,
++ * emalloc() memory goes to a heap of its own that zmalloc_heap_reset() drops
++ * at request end, like ZendMM's heap, so the executor can skip freeing it
++ * block by block.  USE_ZMALLOC_HEAP=0 turns it off. */
++#include <dlfcn.h>
++
++static void *(*zm_heap_malloc)(size_t);
++static void *(*zm_heap_realloc)(void *, size_t);
++static void (*zm_heap_free)(void *);
++static void (*zm_heap_reset)(void);
++
++static void *zend_zm_heap_malloc(size_t len ZEND_FILE_LINE_DC ZEND_FILE_LINE_ORIG_DC)
++{
++	void *p = zm_heap_malloc(len);
++	if (EXPECTED(p || !len)) {
++		return p;
++	}
++	zend_out_of_memory();
++}
++
++static void zend_zm_heap_free(void *p ZEND_FILE_LINE_DC ZEND_FILE_LINE_ORIG_DC)
++{
++	zm_heap_free(p);
++}
++
++static void *zend_zm_heap_realloc(void *p, size_t len ZEND_FILE_LINE_DC ZEND_FILE_LINE_ORIG_DC)
++{
++	p = zm_heap_realloc(p, len);
++	if (EXPECTED(p || !len)) {
++		return p;
++	}
++	zend_out_of_memory();
++}
++
++static void zend_zm_heap_shutdown(bool full, bool silent)
++{
++	(void)silent;
++	if (!full) {
++		zm_heap_reset();
++	}
++}
++
++static bool zend_zm_heap_lookup(void)
++{
++	const char *tmp = getenv("USE_ZMALLOC_HEAP");
++
++	if (tmp && !ZEND_ATOL(tmp)) {
++		return false;
++	}
++	zm_heap_malloc = (void *(*)(size_t)) dlsym(RTLD_DEFAULT, "zmalloc_heap_malloc");
++	zm_heap_realloc = (void *(*)(void *, size_t)) dlsym(RTLD_DEFAULT, "zmalloc_heap_realloc");
++	zm_heap_free = (void (*)(void *)) dlsym(RTLD_DEFAULT, "zmalloc_heap_free");
++	zm_heap_reset = (void (*)(void)) dlsym(RTLD_DEFAULT, "zmalloc_heap_reset");
++	return zm_heap_malloc && zm_heap_realloc && zm_heap_free && zm_heap_reset;
++}
++#endif
++
+ static void alloc_globals_ctor(zend_alloc_globals *alloc_globals)
+ {
+ 	char *tmp;
+@@ -3390,7 +3458,12 @@
+ 		mm_heap->overflow = 0;
+ 		mm_heap->fallible = false;
+ 
+-		if (!tracked) {
++		if (!tracked && zend_zm_heap_lookup()) {
++			mm_heap->custom_heap._malloc = zend_zm_heap_malloc;
++			mm_heap->custom_heap._free = zend_zm_heap_free;
++			mm_heap->custom_heap._realloc = zend_zm_heap_realloc;
++			mm_heap->custom_heap._shutdown = zend_zm_heap_shutdown;
++		} else if (!tracked) {
+ 			/* Use system allocator. */
+ 			mm_heap->custom_heap._malloc = __zend_malloc;
+ 			mm_heap->custom_heap._free = __zend_free;
