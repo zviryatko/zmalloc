@@ -156,9 +156,9 @@ ZendMM:
 |---|---|---|---|
 | ZendMM + musl | 100 % | 39 | 70 MB |
 | **ZendMM + zmalloc preloaded** | **100 %** (108 % on SQLite) | 37 | 69 MB |
-| **zmalloc request heap, 16 MB kept** | **97 %** (104 % on SQLite) | 35 | 73 MB |
-| zmalloc request heap, 8 MB kept | 93 % | 478 | 64 MB |
-| zmalloc request heap, 4 MB kept | 91 % | 711 | 52 MB |
+| **zmalloc request heap** | **97 %** (105 % on SQLite) | 37 | 70 MB |
+| same, capped at 4 MB | 91 % | 711 | 52 MB |
+| same, capped at 4 MB, `ZMALLOC_MADV=free` | 94 % | 265 | 59 MB |
 | `USE_ZEND_ALLOC=0` + zmalloc | 89 % | 43 | 87 MB |
 | `USE_ZEND_ALLOC=0` + jemalloc | 89 % | 40 | 79 MB |
 | `USE_ZEND_ALLOC=0` + mimalloc | 74 % | 35 | 102 MB |
