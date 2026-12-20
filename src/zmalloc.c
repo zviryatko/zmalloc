@@ -25,13 +25,25 @@
  * Threads: one lock around every operation.  Meant for runtimes that
  * allocate from one thread at a time (PHP NTS, Ruby/Python with a GIL);
  * library threads only pay an uncontended atomic.  malloc_usable_size does
- * not take the lock.
+ * not take the lock for chunk blocks.  Like every lock-based malloc it is
+ * not async-signal-safe: a signal handler that allocates while its thread
+ * is inside malloc aborts with a message instead of deadlocking.
+ *
+ * Which pointers are ours: every chunk and huge block is registered in a
+ * two-level radix map at 2 MB granularity, so free() never reads memory at
+ * a foreign address.  A pointer that is not ours is ignored by free() (a
+ * glibc LD_PRELOAD process can hand back blocks from ld.so's start-up
+ * allocator) and aborts realloc(); the debug build aborts on both.
+ *
+ * Hardening: free-list links are XOR-mangled with a per-process secret and
+ * the slot address (safe-linking) and checked to stay inside their run;
+ * free() checks that a small pointer is the start of a handed-out slot.
  *
  * Build:  cc -O2 -shared -fPIC -fvisibility=hidden -o libzmalloc.so zmalloc.c
  *         -DZMALLOC_STATS : keep counters, print them at exit when ZMALLOC_STATS=1
  *                           (also exports zm_dump_stats() and zm_resident_kb() for probes)
  *         -DZMALLOC_DEBUG : poison freed memory, check free list membership
- * Env:    ZMALLOC_RETAIN_KB (16384), ZMALLOC_CACHE_CHUNKS (1),
+ * Env:    ZMALLOC_RETAIN_KB (16384, max 64 GB), ZMALLOC_CACHE_CHUNKS (1, max 4096),
  *         ZMALLOC_MADV (dontneed|free|none), ZMALLOC_STATS (0|1),
  *         ZMALLOC_THP (0|1: madvise(MADV_HUGEPAGE) on chunks; needs THP "madvise" or "always")
  */
@@ -41,10 +53,15 @@
 #include <sched.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef __GLIBC__
+#include <malloc.h>   /* struct mallinfo, mallinfo2 */
+#endif
 
 #ifndef MADV_FREE
 #define MADV_FREE 8
@@ -74,6 +91,7 @@
 #define ZM_NBINS        35
 #define ZM_MAGIC        0x5a4d4d32u                                  /* "ZMM2" */
 #define ZM_HUGE_BIN     1                                            /* 32 B bin for huge-block records */
+#define ZM_PURGE_BATCH  64u                                          /* pages: smallest dirty growth between purges */
 
 /* ---------------------------------------------------------------- bins */
 
@@ -82,9 +100,10 @@ struct zm_bin_info {
     uint16_t pages;  /* pages per run */
     uint16_t count;  /* objects per run */
     uint16_t limit;  /* count * size: bump allocation stops here */
+    uint32_t rcp;    /* ceil(2^32 / size): off / size == (off * rcp) >> 32 for every off in a run */
 };
 
-#define B(sz, pg) { sz, pg, (pg * 4096) / sz, ((pg * 4096) / sz) * sz }
+#define B(sz, pg) { sz, pg, (pg * 4096) / sz, ((pg * 4096) / sz) * sz, (uint32_t)(((1ull << 32) + sz - 1) / sz) }
 static const struct zm_bin_info zm_bins[ZM_NBINS] = {
     B(16, 1),   B(32, 1),   B(48, 1),   B(64, 1),   B(80, 1),   B(96, 1),   B(112, 1),  B(128, 1),
     B(160, 1),  B(192, 1),  B(224, 1),  B(256, 1),  B(320, 1),  B(384, 1),  B(448, 1),  B(512, 1),
@@ -148,8 +167,9 @@ _Static_assert(offsetof(zm_chunk, hdr) == 4 * 4096, "page records must fill exac
 struct zm_huge {
     void *ptr;
     size_t size;      /* mapped size, page multiple */
-    struct zm_huge *next;
+    struct zm_huge *next, *prev;   /* all huge blocks, for statistics and mallinfo */
 };
+_Static_assert(sizeof(struct zm_huge) <= 32, "huge record must fit the 32 B bin");
 
 /* ---------------------------------------------------------------- heap */
 
@@ -169,12 +189,16 @@ static struct {
     int       lazy;            /* purged with MADV_FREE: a purged page may keep its data */
     int       print_stats;
     int       thp;             /* ZM_THP=1: madvise(MADV_HUGEPAGE) on chunks and huge blocks */
-    uintptr_t key;             /* second word of a freed small slot: a double free check */
+    uintptr_t key;             /* second word of a freed small slot (xor its address): a double free check */
+    uintptr_t secret;          /* free-list link mangling */
+    uintptr_t map_hint;        /* where the next chunk mapping is likely to land 2 MB aligned */
     size_t    retain_pages;
     size_t    purge_next;      /* do not try purging again before dirty_pages reaches this */
     unsigned  cache_chunks;
     unsigned  chunks_count;
     unsigned  empty_chunks;
+    unsigned  huge_count;
+    size_t    huge_bytes;
     size_t    dirty_pages;
     zm_page  *avail[ZM_NBINS];
     zm_chunk *chunks, *chunks_tail;
@@ -193,21 +217,40 @@ static struct {
 
 /* ---------------------------------------------------------------- lock */
 
-static volatile int zm_lk;
+static void zm_fatal(const char *msg);
 
-static inline void zm_lock(void)
+/* The lock word holds the owner's thread id, so a thread that finds the lock
+   taken by itself (a signal handler that interrupted malloc and calls malloc
+   again) aborts with a message instead of spinning forever. */
+static uintptr_t zm_lk;
+
+static inline uintptr_t zm_self(void)
 {
-    if (LIKELY(!__atomic_exchange_n(&zm_lk, 1, __ATOMIC_ACQUIRE)))
-        return;
+    return (uintptr_t)pthread_self();
+}
+
+static void zm_lock_slow(uintptr_t self)
+{
+    if (__atomic_load_n(&zm_lk, __ATOMIC_RELAXED) == self)
+        zm_fatal("malloc re-entered by the thread that holds its lock (allocating in a signal handler?)");
     for (int spins = 0;; spins++) {
+        uintptr_t z = 0;
         if (!__atomic_load_n(&zm_lk, __ATOMIC_RELAXED) &&
-            !__atomic_exchange_n(&zm_lk, 1, __ATOMIC_ACQUIRE))
+            __atomic_compare_exchange_n(&zm_lk, &z, self, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
             return;
         if (spins >= 64) {
             sched_yield();
             spins = 0;
         }
     }
+}
+
+static inline void zm_lock(void)
+{
+    uintptr_t self = zm_self(), z = 0;
+    if (LIKELY(__atomic_compare_exchange_n(&zm_lk, &z, self, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)))
+        return;
+    zm_lock_slow(self);
 }
 
 static inline void zm_unlock(void)
@@ -225,13 +268,35 @@ static void zm_fatal(const char *msg)
     abort();
 }
 
-static long zm_env_long(const char *name, long def)
+/* getenv and strtol without libc: init runs inside the first malloc, which
+   may come from anywhere (a constructor, ld.so, a signal handler) */
+extern char **environ;
+
+static const char *zm_getenv(const char *name)
 {
-    const char *v = getenv(name);
+    size_t n = strlen(name);
+    char **e = environ;
+    if (!e) return NULL;
+    for (; *e; e++)
+        if (!strncmp(*e, name, n) && (*e)[n] == '=') return *e + n + 1;
+    return NULL;
+}
+
+/* a decimal integer clamped to [lo, hi]; def when unset or not a number */
+static long zm_env_long(const char *name, long def, long lo, long hi)
+{
+    const char *v = zm_getenv(name);
     if (!v || !*v) return def;
-    char *end;
-    long r = strtol(v, &end, 10);
-    return *end ? def : r;
+    int neg = *v == '-';
+    if (*v == '-' || *v == '+') v++;
+    if (!*v) return def;
+    long r = 0;
+    for (; *v; v++) {
+        if (*v < '0' || *v > '9') return def;
+        if (r < hi) r = r * 10 + (*v - '0');   /* saturates: hi is far below LONG_MAX / 10 */
+    }
+    if (neg) r = -r;
+    return r < lo ? lo : r > hi ? hi : r;
 }
 
 static inline zm_chunk *zm_chunk_of(const void *p)
@@ -275,6 +340,58 @@ static inline unsigned bm_count(const uint64_t *m, unsigned start, unsigned n)
     return c;
 }
 
+/* ---------------------------------------------------------------- address map */
+
+/* One entry per 2 MB of address space: 0 = not ours, ZM_MAP_CHUNK = a chunk,
+   anything else = the record of a huge block that starts there.  Leaves are
+   mapped on demand and never freed, so lookups need no lock. */
+#if UINTPTR_MAX > 0xffffffffu
+#define ZM_VA_BITS 48
+#else
+#define ZM_VA_BITS 32
+#endif
+#define ZM_GRAN_SHIFT  21
+#define ZM_LEAF_BITS   13                                    /* 8192 entries: 16 GB per leaf */
+#define ZM_GRAN_BITS   (ZM_VA_BITS - ZM_GRAN_SHIFT)
+#define ZM_TOP_BITS    (ZM_GRAN_BITS > ZM_LEAF_BITS ? ZM_GRAN_BITS - ZM_LEAF_BITS : 0)
+#define ZM_MAP_CHUNK   ((uintptr_t)1)
+
+static uintptr_t *zm_map[(size_t)1 << ZM_TOP_BITS];
+
+static inline uintptr_t zm_map_get(const void *p)
+{
+    uintptr_t a = (uintptr_t)p;
+#if ZM_VA_BITS < 64 && UINTPTR_MAX > 0xffffffffu
+    if (a >> ZM_VA_BITS) return 0;
+#endif
+    uintptr_t g = a >> ZM_GRAN_SHIFT;
+    uintptr_t *leaf = __atomic_load_n(&zm_map[g >> ZM_LEAF_BITS], __ATOMIC_ACQUIRE);
+    if (!leaf) return 0;
+    return __atomic_load_n(&leaf[g & ((1u << ZM_LEAF_BITS) - 1)], __ATOMIC_ACQUIRE);
+}
+
+static void *zm_mmap(size_t size);
+
+/* under the lock; 0 when the leaf could not be mapped */
+static int zm_map_set(const void *p, uintptr_t v)
+{
+    uintptr_t a = (uintptr_t)p;
+#if ZM_VA_BITS < 64 && UINTPTR_MAX > 0xffffffffu
+    if (a >> ZM_VA_BITS) return 0;   /* outside the map: never handed out */
+#endif
+    uintptr_t g = a >> ZM_GRAN_SHIFT;
+    uintptr_t **slot = &zm_map[g >> ZM_LEAF_BITS];
+    uintptr_t *leaf = *slot;
+    if (!leaf) {
+        if (!v) return 1;
+        leaf = zm_mmap(sizeof(uintptr_t) << ZM_LEAF_BITS);
+        if (!leaf) return 0;
+        __atomic_store_n(slot, leaf, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&leaf[g & ((1u << ZM_LEAF_BITS) - 1)], v, __ATOMIC_RELEASE);
+    return 1;
+}
+
 /* ---------------------------------------------------------------- mmap */
 
 static void *zm_mmap(size_t size)
@@ -283,22 +400,35 @@ static void *zm_mmap(size_t size)
     return p == MAP_FAILED ? NULL : p;
 }
 
-/* size is a page multiple, align a power of two >= page size */
+/* size is a page multiple, align a power of two >= page size.  The kernel
+   hands out mappings top-down, so the range just below the previous aligned
+   mapping is usually free and aligned: one mmap.  Otherwise over-map by the
+   alignment and trim, instead of first trying a plain mmap that is almost
+   never aligned. */
 static void *zm_mmap_aligned(size_t size, size_t align)
 {
-    void *p = zm_mmap(size);
-    if (!p) return NULL;
-    if (((uintptr_t)p & (align - 1)) == 0) return p;
-    munmap(p, size);
-
+    void *p;
+    uintptr_t hint = H.map_hint;
+    if (hint && !(hint & (align - 1))) {
+        p = mmap((void *)hint, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p != MAP_FAILED) {
+            if (p == (void *)hint) goto done;
+            munmap(p, size);
+        }
+    }
     p = zm_mmap(size + align);
     if (!p) return NULL;
-    uintptr_t a = ((uintptr_t)p + align - 1) & ~(uintptr_t)(align - 1);
-    size_t head = a - (uintptr_t)p;
-    size_t tail = align - head;
-    if (head) munmap(p, head);
-    if (tail) munmap((char *)a + size, tail);
-    return (void *)a;
+    {
+        uintptr_t a = ((uintptr_t)p + align - 1) & ~(uintptr_t)(align - 1);
+        size_t head = a - (uintptr_t)p;
+        size_t tail = align - head;
+        if (head) munmap(p, head);
+        if (tail) munmap((char *)a + size, tail);
+        p = (void *)a;
+    }
+done:
+    H.map_hint = (uintptr_t)p > size ? (uintptr_t)p - size : 0;
+    return p;
 }
 
 /* ---------------------------------------------------------------- chunk lists */
@@ -324,6 +454,10 @@ static zm_chunk *zm_chunk_new(void)
 {
     zm_chunk *c = zm_mmap_aligned(ZM_CHUNK_SIZE, ZM_CHUNK_SIZE);
     if (UNLIKELY(!c)) return NULL;
+    if (UNLIKELY(!zm_map_set(c, ZM_MAP_CHUNK))) {
+        munmap(c, ZM_CHUNK_SIZE);
+        return NULL;
+    }
     if (H.thp) madvise(c, ZM_CHUNK_SIZE, MADV_HUGEPAGE);   /* one fault per chunk instead of 512 */
     /* fresh mapping: pages[] are zero = PG_FREE, dirty_map is zero = clean */
     c->hdr.magic = ZM_MAGIC;
@@ -353,6 +487,7 @@ static void zm_chunk_unmap(zm_chunk *c)
     H.dirty_pages -= c->hdr.dirty_pages;
     H.chunks_count--;
     ST_INC(chunks_unmapped);
+    zm_map_set(c, 0);
     munmap(c, ZM_CHUNK_SIZE);
 }
 
@@ -387,21 +522,32 @@ static int zm_find_run(const zm_chunk *c, unsigned n, unsigned *start)
 
 /* Give a free range back to the kernel.  The caller clears its dirty bits only
    when this succeeds: calloc() skips the memset for pages whose bits are clear,
-   so a range the kernel refused must stay dirty.  A refusal (MADV_FREE on a
-   kernel before 4.5, for example) turns purging off for good. */
+   so a range the kernel refused must stay dirty.
+     - EINVAL for MADV_FREE (a kernel before 4.5): fall back to MADV_DONTNEED;
+     - EINVAL for MADV_DONTNEED (locked memory, say): it will never work, stop;
+     - anything else (EAGAIN, ENOMEM) is transient: this range stays dirty and
+       the next purge, one batch later, tries again. */
 static int zm_release(void *p, size_t len)
 {
-    int saved = errno;
     if (!H.madv) return 0;   /* 0 is MADV_NORMAL, which releases nothing */
-    if (madvise(p, len, H.madv) == 0) return 1;
-    errno = saved;   /* free() must not change errno */
-    H.madv = 0;
-    return 0;
+    int saved = errno;
+    for (;;) {
+        if (madvise(p, len, H.madv) == 0) return 1;
+        int e = errno;
+        errno = saved;   /* free() must not change errno */
+        if (e == EINVAL && H.madv == MADV_FREE) {
+            H.madv = MADV_DONTNEED;   /* H.lazy stays set: pages purged before may keep data */
+            continue;
+        }
+        if (e == EINVAL) H.madv = 0;
+        return 0;
+    }
 }
 
 /* release dirty runs of at least minrun pages until at most target dirty pages remain */
-static void zm_purge_pass(size_t target, unsigned minrun)
+static size_t zm_purge_pass(size_t target, unsigned minrun)
 {
+    size_t released = 0;
     for (zm_chunk *c = H.chunks; c && H.madv && H.dirty_pages > target; c = c->hdr.next) {
         if (!c->hdr.dirty_pages) continue;
         unsigned i = ZM_HDR_PAGES;
@@ -416,27 +562,32 @@ static void zm_purge_pass(size_t target, unsigned minrun)
                 bm_clear(c->hdr.dirty_map, i, n);
                 c->hdr.dirty_pages -= n;
                 H.dirty_pages -= n;
+                released += n;
                 ST_INC(madvise_calls);
                 ST_ADD(madvise_pages, n);
             }
             i = j;
         }
     }
+    return released;
 }
 
 /* release the whole body of every empty chunk that still has dirty pages: one call per chunk */
-static void zm_purge_empty_chunks(size_t target)
+static size_t zm_purge_empty_chunks(size_t target)
 {
+    size_t released = 0;
     for (zm_chunk *c = H.chunks; c && H.madv && H.dirty_pages > target; c = c->hdr.next) {
         if (c->hdr.free_pages != ZM_USABLE_PAGES || !c->hdr.dirty_pages) continue;
         if (!zm_release(zm_page_addr(c, ZM_HDR_PAGES), (size_t)ZM_USABLE_PAGES * ZM_PAGE_SIZE))
             break;
         memset(c->hdr.dirty_map, 0, sizeof c->hdr.dirty_map);
         H.dirty_pages -= c->hdr.dirty_pages;
+        released += c->hdr.dirty_pages;
         ST_INC(madvise_calls);
         ST_ADD(madvise_pages, c->hdr.dirty_pages);
         c->hdr.dirty_pages = 0;
     }
+    return released;
 }
 
 /* release every free run that contains a dirty page, clean pages included, so
@@ -472,8 +623,12 @@ static void zm_purge(void)
     zm_purge_pass(target, 4);                         /* coalesced dirty runs */
     if (H.dirty_pages > 2 * H.retain_pages)
         zm_purge_free_runs(target);                   /* far over: scattered pages, by free run */
-    /* if the target was not reached, wait for half a cap more before scanning again */
-    H.purge_next = H.dirty_pages > H.retain_pages ? H.dirty_pages + H.retain_pages / 2 : H.retain_pages;
+    /* if the target was not reached, wait for half a cap more before scanning
+       again; never less than a minimum batch, so a cap of 0 does not scan every
+       chunk on every free */
+    size_t step = H.retain_pages / 2 > ZM_PURGE_BATCH ? H.retain_pages / 2 : ZM_PURGE_BATCH;
+    H.purge_next = H.dirty_pages > H.retain_pages ? H.dirty_pages + step
+                 : H.retain_pages > ZM_PURGE_BATCH ? H.retain_pages : ZM_PURGE_BATCH;
 }
 
 /* ---------------------------------------------------------------- pages */
@@ -541,6 +696,20 @@ static void zm_pages_free(zm_chunk *c, unsigned start, unsigned n)
 
 /* ---------------------------------------------------------------- small */
 
+/* Free-list links are stored mangled (safe-linking): an overflow into a freed
+   slot, or a leaked slot's contents, do not give a usable pointer. */
+static inline void *zm_link(const void *slot, const void *next)
+{
+    return (void *)((uintptr_t)next ^ ((uintptr_t)slot >> ZM_PAGE_SHIFT) ^ H.secret);
+}
+#define zm_next(slot) ((void *)zm_link((slot), *(void *const *)(slot)))
+
+/* the double free marker of a slot: differs per slot */
+static inline uintptr_t zm_marker(const void *slot)
+{
+    return H.key ^ (uintptr_t)slot;
+}
+
 static void *zm_alloc_small(unsigned bin)
 {
     const struct zm_bin_info *bi = &zm_bins[bin];
@@ -570,7 +739,14 @@ static void *zm_alloc_small(unsigned bin)
     void *p;
     if (pg->free) {
         p = pg->free;
-        pg->free = *(void **)p;
+        void *next = zm_next(p);
+        if (next) {
+            /* a link must point at a slot of the same run */
+            char *run = zm_run_addr(pg);
+            if (UNLIKELY((uintptr_t)next & 15 || (char *)next < run || (char *)next >= run + pg->bump))
+                zm_fatal("malloc(): corrupted free list (write after free?)");
+        }
+        pg->free = next;
     } else {
         p = (char *)zm_run_addr(pg) + pg->bump;
         pg->bump += bi->size;
@@ -593,29 +769,33 @@ static void *zm_alloc_small(unsigned bin)
 static void zm_free_small(zm_chunk *c, zm_page *pg, unsigned idx, void *p)
 {
     unsigned bin = pg->bin;
+    const struct zm_bin_info *bi = &zm_bins[bin];
     /* A run with no live object (the bin's kept run) cannot hold p. */
     if (UNLIKELY(pg->used == 0)) zm_fatal("free(): double free");
-#ifdef ZMALLOC_DEBUG
+    /* p must be the start of a slot that was handed out: an interior or
+       stale pointer would put an overlapping slot on the free list */
     {
-        size_t off = (char *)p - (char *)zm_page_addr(c, idx);
-        if (off % zm_bins[bin].size || off >= pg->bump)
+        uint32_t off = (uint32_t)((char *)p - (char *)zm_page_addr(c, idx));
+        uint32_t q = (uint32_t)(((uint64_t)off * bi->rcp) >> 32);   /* off / size */
+        if (UNLIKELY(q * bi->size != off || off >= pg->bump))
             zm_fatal("free(): pointer is not the start of an object");
-        for (void *q = pg->free; q; q = *(void **)q)
-            if (q == p) zm_fatal("free(): double free");
-        memset(p, 0xdd, zm_bins[bin].size);
     }
+#ifdef ZMALLOC_DEBUG
+    for (void *q = pg->free; q; q = zm_next(q))
+        if (q == p) zm_fatal("free(): double free");
+    memset(p, 0xdd, bi->size);
 #endif
-    /* A freed slot holds the key in its second word.  A slot that holds it is
-       a double free, or a live object whose data happens to match: the run's
-       free list decides.  The walk is bounded, so a list broken by a write
-       after free cannot loop. */
-    if (UNLIKELY(((uintptr_t *)p)[1] == H.key)) {
-        unsigned n = zm_bins[bin].count;
-        for (void *q = pg->free; q && n; q = *(void **)q, n--)
+    /* A freed slot holds its marker in its second word.  A slot that holds it
+       is a double free, or a live object whose data happens to match: the
+       run's free list decides.  The walk is bounded, so a list broken by a
+       write after free cannot loop. */
+    if (UNLIKELY(((uintptr_t *)p)[1] == zm_marker(p))) {
+        unsigned n = bi->count;
+        for (void *q = pg->free; q && n; q = zm_next(q), n--)
             if (q == p) zm_fatal("free(): double free");
     }
-    *(void **)p = pg->free;
-    ((uintptr_t *)p)[1] = H.key;
+    *(void **)p = zm_link(p, pg->free);
+    ((uintptr_t *)p)[1] = zm_marker(p);
     pg->free = p;
 
     if (--pg->used == 0) {
@@ -660,7 +840,7 @@ static void *zm_alloc_large(size_t size, int *clean)
     pg->used = 0;
     pg->bump = 0;
     pg->bin = 0;
-    pg->len = (uint16_t)n;
+    __atomic_store_n(&pg->len, (uint16_t)n, __ATOMIC_RELAXED);   /* read by malloc_usable_size without the lock */
     pg->kind = PG_LRUN;
     for (unsigned k = 1; k < n; k++) {
         c->pages[s + k].kind = PG_LRUN_CONT;
@@ -681,7 +861,7 @@ static int zm_try_grow_large(zm_chunk *c, unsigned i, unsigned on, unsigned n)
         c->pages[k].len = (uint16_t)(k - i);
     }
     zm_pages_claimed(c, i + on, n - on);
-    c->pages[i].len = (uint16_t)n;
+    __atomic_store_n(&c->pages[i].len, (uint16_t)n, __ATOMIC_RELAXED);
     return 1;
 }
 
@@ -709,30 +889,43 @@ static void *zm_alloc_huge(size_t size, size_t align)
         zm_free_ptr(h);
         return NULL;
     }
+    if (UNLIKELY(!zm_map_set(p, (uintptr_t)h))) {
+        munmap(p, map);
+        zm_free_ptr(h);
+        return NULL;
+    }
     if (H.thp) madvise(p, map, MADV_HUGEPAGE);
     h->ptr = p;
     h->size = map;
+    h->prev = NULL;
     h->next = H.huge;
+    if (H.huge) H.huge->prev = h;
     H.huge = h;
+    H.huge_count++;
+    H.huge_bytes += map;
     ST_INC(huge_allocs);
     return p;
 }
 
-static struct zm_huge **zm_huge_find(const void *p)
+static void zm_free_huge(struct zm_huge *h)
 {
-    for (struct zm_huge **pp = &H.huge; *pp; pp = &(*pp)->next)
-        if ((*pp)->ptr == p) return pp;
-    return NULL;
-}
-
-static void zm_free_huge(void *p)
-{
-    struct zm_huge **pp = zm_huge_find(p);
-    if (UNLIKELY(!pp)) zm_fatal("free(): unknown huge block");
-    struct zm_huge *h = *pp;
-    *pp = h->next;
+    if (h->prev) h->prev->next = h->next; else H.huge = h->next;
+    if (h->next) h->next->prev = h->prev;
+    H.huge_count--;
+    H.huge_bytes -= h->size;
+    zm_map_set(h->ptr, 0);
     munmap(h->ptr, h->size);
     zm_free_ptr(h);
+}
+
+/* p is not a block of ours: see the comment at the top */
+static void zm_foreign(const char *what)
+{
+#ifdef ZMALLOC_DEBUG
+    zm_fatal(what);
+#else
+    (void)what;
+#endif
 }
 
 /* ---------------------------------------------------------------- dispatch */
@@ -749,11 +942,13 @@ static void *zm_malloc_locked(size_t size)
 static void zm_free_ptr(void *p)
 {
     zm_chunk *c = zm_chunk_of(p);
-    if (UNLIKELY((void *)c == p)) {
-        zm_free_huge(p);
+    uintptr_t e = zm_map_get(c);
+    if (UNLIKELY(e != ZM_MAP_CHUNK)) {
+        if (!e) { zm_foreign("free(): pointer not from zmalloc"); return; }
+        if ((void *)c != p) zm_fatal("free(): pointer inside a block");
+        zm_free_huge((struct zm_huge *)e);
         return;
     }
-    if (UNLIKELY(c->hdr.magic != ZM_MAGIC)) zm_fatal("free(): pointer not from zmalloc");
     unsigned i = zm_page_idx(c, p);
     zm_page *pg = &c->pages[i];
     switch (PG_KIND(pg)) {
@@ -776,60 +971,52 @@ static void zm_free_ptr(void *p)
     }
 }
 
-static size_t zm_usable_locked(const void *p)
-{
-    zm_chunk *c = zm_chunk_of(p);
-    if ((void *)c == p) {
-        struct zm_huge **pp = zm_huge_find(p);
-        return pp ? (*pp)->size : 0;
-    }
-    if (c->hdr.magic != ZM_MAGIC) return 0;
-    unsigned i = zm_page_idx(c, p);
-    zm_page *pg = &c->pages[i];
-    switch (PG_KIND(pg)) {
-    case PG_SRUN_CONT: pg = &c->pages[i - pg->len]; /* fall through */
-    case PG_SRUN:      return zm_bins[pg->bin].size;
-    case PG_LRUN:      return (size_t)pg->len * ZM_PAGE_SIZE;
-    default:           return 0;
-    }
-}
-
 static void *zm_realloc_locked(void *p, size_t size)
 {
     zm_chunk *c = zm_chunk_of(p);
     size_t old;
+    uintptr_t e = zm_map_get(c);
 
-    if ((void *)c == p) {
-        struct zm_huge **pp = zm_huge_find(p);
-        if (UNLIKELY(!pp)) zm_fatal("realloc(): unknown huge block");
-        struct zm_huge *h = *pp;
+    if (UNLIKELY(e != ZM_MAP_CHUNK)) {
+        /* its size is unknown, so it cannot be moved */
+        if (!e) zm_fatal("realloc(): pointer not from zmalloc");
+        if ((void *)c != p) zm_fatal("realloc(): pointer inside a block");
+        struct zm_huge *h = (struct zm_huge *)e;
         old = h->size;
         if (size > ZM_MAX_LARGE) {
             size_t map = zm_huge_map_size(size);
             if (map == old) return p;
             if (map < old) {
                 munmap((char *)p + map, old - map);
+                H.huge_bytes -= old - map;
                 h->size = map;
                 ST_INC(realloc_inplace);
                 return p;
             }
             /* grow: reserve an aligned range and move the pages there without copying */
             void *np = zm_mmap_aligned(map, ZM_CHUNK_SIZE);
+            if (np && !zm_map_set(np, (uintptr_t)h)) {   /* register first: this can fail, mremap cannot be undone */
+                munmap(np, map);
+                np = NULL;
+            }
             if (np) {
                 void *r = mremap(p, old, map, MREMAP_MAYMOVE | MREMAP_FIXED, np);
                 if (r == np) {
+                    zm_map_set(p, 0);
                     h->ptr = np;
                     h->size = map;
+                    H.huge_bytes += map - old;
+                    if (H.thp) madvise(np, map, MADV_HUGEPAGE);   /* mremap keeps the flag on the moved part only */
                     ST_INC(realloc_inplace);
                     return np;
                 }
+                zm_map_set(np, 0);
                 munmap(np, map);
             }
         }
         goto move;
     }
 
-    if (UNLIKELY(c->hdr.magic != ZM_MAGIC)) zm_fatal("realloc(): pointer not from zmalloc");
     unsigned i = zm_page_idx(c, p);
     zm_page *pg = &c->pages[i];
     switch (PG_KIND(pg)) {
@@ -852,7 +1039,7 @@ static void *zm_realloc_locked(void *p, size_t size)
             if (n == on) { pg->free = (void *)(uintptr_t)size; ST_INC(realloc_inplace); return p; }
             if (n < on) {
                 zm_pages_free(c, i + n, on - n);
-                pg->len = (uint16_t)n;
+                __atomic_store_n(&pg->len, (uint16_t)n, __ATOMIC_RELAXED);   /* read by malloc_usable_size without the lock */
                 pg->free = (void *)(uintptr_t)size;
                 ST_INC(realloc_inplace);
                 return p;
@@ -900,13 +1087,14 @@ static void zm_init(void)
         while (zm_bins[b].size < i * 16) b++;
         zm_size_bin[i] = (uint8_t)b;
     }
-    long kb = zm_env_long("ZMALLOC_RETAIN_KB", 16384);
-    H.retain_pages = kb <= 0 ? 0 : (size_t)kb * 1024 / ZM_PAGE_SIZE;
-    H.purge_next = H.retain_pages;
-    long cc = zm_env_long("ZMALLOC_CACHE_CHUNKS", 1);
-    H.cache_chunks = cc <= 0 ? 0 : (unsigned)cc;
+    /* clamped: 64 GB retained, 4096 cached chunks (8 GB); also keeps the
+       page arithmetic from overflowing on 32-bit targets */
+    long kb = zm_env_long("ZMALLOC_RETAIN_KB", 16384, 0, 64L << 20);
+    H.retain_pages = (size_t)kb / (ZM_PAGE_SIZE / 1024);
+    H.purge_next = H.retain_pages > ZM_PURGE_BATCH ? H.retain_pages : ZM_PURGE_BATCH;
+    H.cache_chunks = (unsigned)zm_env_long("ZMALLOC_CACHE_CHUNKS", 1, 0, 4096);
     H.madv = MADV_DONTNEED;
-    const char *m = getenv("ZMALLOC_MADV");
+    const char *m = zm_getenv("ZMALLOC_MADV");
     if (m) {
         if (!strcmp(m, "free")) H.madv = MADV_FREE;
         else if (!strcmp(m, "none")) H.madv = 0;
@@ -918,10 +1106,19 @@ static void zm_init(void)
        kernel page.  Purging stays off there; empty chunks are still unmapped,
        because 2 MB is a multiple of every page size. */
     if (sysconf(_SC_PAGESIZE) != (long)ZM_PAGE_SIZE) H.madv = 0;
-    H.print_stats = zm_env_long("ZMALLOC_STATS", 0) != 0;
-    H.thp = zm_env_long("ZMALLOC_THP", 0) != 0;
-    /* not a secret: a match only starts the free list walk that confirms it */
-    H.key = (((uintptr_t)&H ^ (uintptr_t)0x7a6d616c6c6f63ull) * (uintptr_t)0x9e3779b97f4a7c15ull) | 1;
+    H.print_stats = zm_env_long("ZMALLOC_STATS", 0, 0, 1) != 0;
+    H.thp = zm_env_long("ZMALLOC_THP", 0, 0, 1) != 0;
+    /* the kernel's 16 random bytes (AT_RANDOM); address bits when missing */
+    uintptr_t r0 = 0, r1 = 0;
+    const unsigned char *rnd = (const unsigned char *)getauxval(AT_RANDOM);
+    if (rnd) {
+        memcpy(&r0, rnd, sizeof r0);
+        memcpy(&r1, rnd + 8, sizeof r1);
+    }
+    r0 ^= ((uintptr_t)&H ^ (uintptr_t)0x7a6d616c6c6f63ull) * (uintptr_t)0x9e3779b97f4a7c15ull;
+    r1 ^= ((uintptr_t)&r0 ^ (uintptr_t)zm_getenv) * (uintptr_t)0xbf58476d1ce4e5b9ull;
+    H.secret = r0;
+    H.key = r1 | 1;
     H.init = 1;
 }
 
@@ -1053,7 +1250,11 @@ __attribute__((destructor)) static void zm_dtor(void)
 {
 #ifdef ZMALLOC_STATS
     static int reported;
-    if (H.print_stats && !reported++) zm_print_stats();
+    if (H.print_stats && !reported++) {
+        zm_lock();   /* other threads may still allocate during exit() */
+        zm_print_stats();
+        zm_unlock();
+    }
 #endif
 }
 
@@ -1076,9 +1277,12 @@ ZM_EXPORT void free(void *p)
 {
     if (!p) return;
     zm_lock();
-    if (UNLIKELY(!H.init)) zm_fatal("free() before any allocation");
-    ST_INC(free_calls);
-    zm_free_ptr(p);
+    if (LIKELY(H.init)) {          /* before the first malloc nothing is ours */
+        ST_INC(free_calls);
+        zm_free_ptr(p);
+    } else {
+        zm_foreign("free(): pointer not from zmalloc");
+    }
     zm_unlock();
 }
 
@@ -1111,9 +1315,14 @@ ZM_EXPORT void *calloc(size_t n, size_t m)
 ZM_EXPORT void *realloc(void *p, size_t size)
 {
     if (!p) return malloc(size);
+#ifdef __GLIBC__
+    /* glibc frees and returns NULL; musl, whose behaviour zmalloc keeps
+       elsewhere, returns a minimal block like malloc(0) */
+    if (!size) { free(p); return NULL; }
+#endif
     if (UNLIKELY(size > (size_t)PTRDIFF_MAX)) { errno = ENOMEM; return NULL; }
     zm_lock();
-    if (UNLIKELY(!H.init)) zm_fatal("realloc() before any allocation");
+    if (UNLIKELY(!H.init)) zm_fatal("realloc(): pointer not from zmalloc");
     ST_INC(realloc_calls);
     void *r = zm_realloc_locked(p, size);
     zm_unlock();
@@ -1148,48 +1357,137 @@ ZM_EXPORT int posix_memalign(void **res, size_t align, size_t size)
 }
 
 /* Ruby's GC calls this on every xmalloc and xfree to account for memory
-   pressure, so it must not cost a lock.  The record of a live block only
-   changes through operations on that block, which the caller serialises; the
-   avail bit in `kind` may flip concurrently and is masked out. */
+   pressure, so it must not cost a lock.  The address map says whether p is
+   in a chunk without touching p's memory.  The record of a live block only
+   changes through operations on that block, which the caller serialises
+   (an in-place realloc rewrites `len`); the avail bit in `kind` may flip
+   concurrently and is masked out.  The fields are read atomically, so a
+   caller that races its own realloc gets the old or the new size, not a
+   torn value. */
 ZM_EXPORT size_t malloc_usable_size(void *p)
 {
     if (!p) return 0;
     zm_chunk *c = zm_chunk_of(p);
-    if (LIKELY((void *)c != p)) {
-        if (UNLIKELY(!H.init) || c->hdr.magic != ZM_MAGIC) return 0;
+    uintptr_t e = zm_map_get(c);
+    if (LIKELY(e == ZM_MAP_CHUNK)) {
         unsigned i = zm_page_idx(c, p);
         const zm_page *pg = &c->pages[i];
         switch (__atomic_load_n(&pg->kind, __ATOMIC_RELAXED) & 0x7f) {
-        case PG_SRUN_CONT: pg = &c->pages[i - pg->len]; /* fall through */
-        case PG_SRUN:      return zm_bins[pg->bin].size;
-        case PG_LRUN:      return (size_t)pg->len * ZM_PAGE_SIZE;
+        case PG_SRUN_CONT: pg = &c->pages[i - __atomic_load_n(&pg->len, __ATOMIC_RELAXED)]; /* fall through */
+        case PG_SRUN:      return zm_bins[__atomic_load_n(&pg->bin, __ATOMIC_RELAXED)].size;
+        case PG_LRUN:      return (size_t)__atomic_load_n(&pg->len, __ATOMIC_RELAXED) * ZM_PAGE_SIZE;
         default:           return 0;
         }
     }
-    zm_lock();                      /* huge: the list may change under us */
-    size_t s = H.init ? zm_usable_locked(p) : 0;
+    if (!e || (void *)c != p) return 0;
+    zm_lock();                      /* huge: the record could be freed under us */
+    e = zm_map_get(c);
+    size_t s = e && e != ZM_MAP_CHUNK ? ((struct zm_huge *)e)->size : 0;
     zm_unlock();
     return s;
 }
 
-/* Request-end hook: drop every dirty page and every empty chunk. */
+/* Request-end hook: drop every dirty page and every empty chunk.  Returns 1
+   when memory went back to the kernel, 0 when there was nothing to release. */
 ZM_EXPORT int malloc_trim(size_t pad)
 {
     (void)pad;
+    size_t released = 0;
     zm_lock();
     if (H.init) {
         if (H.madv) {
-            zm_purge_empty_chunks(0);
-            zm_purge_pass(0, 1);
+            released += zm_purge_empty_chunks(0);
+            released += zm_purge_pass(0, 1);
         }
-        H.purge_next = H.retain_pages;
+        H.purge_next = H.retain_pages > ZM_PURGE_BATCH ? H.retain_pages : ZM_PURGE_BATCH;
         zm_chunk *c = H.chunks;
         while (c) {
             zm_chunk *next = c->hdr.next;
-            if (c->hdr.free_pages == ZM_USABLE_PAGES) zm_chunk_unmap(c);
+            if (c->hdr.free_pages == ZM_USABLE_PAGES) {
+                zm_chunk_unmap(c);
+                released++;
+            }
             c = next;
         }
     }
     zm_unlock();
-    return 1;
+    return released != 0;
+}
+
+/* ---------------------------------------------------------------- glibc extras */
+
+ZM_EXPORT void *reallocarray(void *p, size_t n, size_t m)
+{
+    if (n && m > SIZE_MAX / n) { errno = ENOMEM; return NULL; }
+    return realloc(p, n * m);
+}
+
+ZM_EXPORT void *valloc(size_t size)
+{
+    return aligned_alloc(ZM_PAGE_SIZE, size);
+}
+
+ZM_EXPORT void *pvalloc(size_t size)
+{
+    size_t r = (size + ZM_PAGE_SIZE - 1) & ~(ZM_PAGE_SIZE - 1);
+    if (r < size) { errno = ENOMEM; return NULL; }
+    return aligned_alloc(ZM_PAGE_SIZE, r ? r : ZM_PAGE_SIZE);
+}
+
+/* no tunables through mallopt: 0 is "not done" */
+ZM_EXPORT int mallopt(int param, int value)
+{
+    (void)param; (void)value;
+    return 0;
+}
+
+#ifndef __GLIBC__
+struct mallinfo  { int arena, ordblks, smblks, hblks, hblkhd, usmblks, fsmblks, uordblks, fordblks, keepcost; };
+struct mallinfo2 { size_t arena, ordblks, smblks, hblks, hblkhd, usmblks, fsmblks, uordblks, fordblks, keepcost; };
+#endif
+
+/* page-granular: a small run counts as used in full */
+ZM_EXPORT struct mallinfo2 mallinfo2(void)
+{
+    struct mallinfo2 mi;
+    memset(&mi, 0, sizeof mi);
+    zm_lock();
+    size_t free_pages = 0;
+    for (zm_chunk *c = H.chunks; c; c = c->hdr.next) free_pages += c->hdr.free_pages;
+    mi.arena    = (size_t)H.chunks_count * ZM_CHUNK_SIZE;          /* bytes in chunks */
+    mi.ordblks  = H.chunks_count;
+    mi.hblks    = H.huge_count;                                    /* huge mappings */
+    mi.hblkhd   = H.huge_bytes;
+    mi.uordblks = ((size_t)H.chunks_count * ZM_USABLE_PAGES - free_pages) * ZM_PAGE_SIZE;
+    mi.fordblks = free_pages * ZM_PAGE_SIZE;
+    mi.keepcost = H.dirty_pages * ZM_PAGE_SIZE;                     /* freed, still resident */
+    zm_unlock();
+    return mi;
+}
+
+ZM_EXPORT struct mallinfo mallinfo(void)
+{
+    struct mallinfo2 m2 = mallinfo2();
+    struct mallinfo mi;
+#define CL(x) ((x) > (size_t)0x7fffffff ? 0x7fffffff : (int)(x))
+    mi.arena = CL(m2.arena); mi.ordblks = CL(m2.ordblks); mi.smblks = 0;
+    mi.hblks = CL(m2.hblks); mi.hblkhd = CL(m2.hblkhd); mi.usmblks = 0; mi.fsmblks = 0;
+    mi.uordblks = CL(m2.uordblks); mi.fordblks = CL(m2.fordblks); mi.keepcost = CL(m2.keepcost);
+#undef CL
+    return mi;
+}
+
+ZM_EXPORT void malloc_stats(void)
+{
+#ifdef ZMALLOC_STATS
+    zm_dump_stats();
+#else
+    struct mallinfo2 mi = mallinfo2();
+    char buf[256];
+    int n = snprintf(buf, sizeof buf,
+                     "zmalloc: chunks %zu kB, in use %zu kB, free %zu kB (dirty %zu kB), huge %zu blocks %zu kB\n",
+                     mi.arena / 1024, mi.uordblks / 1024, mi.fordblks / 1024, mi.keepcost / 1024,
+                     mi.hblks, mi.hblkhd / 1024);
+    if (n > 0) (void)!write(2, buf, (size_t)n < sizeof buf ? (size_t)n : sizeof buf - 1);
+#endif
 }
