@@ -1,0 +1,62 @@
+===== alpine
+php:  PHP 8.6.1 (cli) (built: Dec 17 2026 14:45:11) (ZTS)
+libc: musl; jemalloc: /usr/lib/libjemalloc.so.2; mimalloc: /usr/lib/libmimalloc.so.2; scale 1, 3 run(s) each
+
+case     config         result   wall ms   vs zend   RSS MB  digest
+objects  zendmm         ok            86      100%     60.4  9eef69f2f03484fa
+objects  libc           ok           114      132%     58.1  9eef69f2f03484fa
+objects  zmalloc        ok            80       93%     54.2  9eef69f2f03484fa
+objects  zmalloc-debug  ok           107      124%     55.3  9eef69f2f03484fa
+objects  jemalloc       ok            92      107%     68.4  9eef69f2f03484fa
+objects  mimalloc       ok            89      103%     69.8  9eef69f2f03484fa
+arrays   zendmm         ok          1119      100%    110.1  8241681a34751377
+arrays   libc           ok          1215      109%    130.7  8241681a34751377
+arrays   zmalloc        ok          1180      105%    110.2  8241681a34751377
+arrays   zmalloc-debug  ok          1412      126%    110.3  8241681a34751377
+arrays   jemalloc       ok           738       66%    126.7  8241681a34751377
+arrays   mimalloc       ok          1184      106%    153.6  8241681a34751377
+json     zendmm         ok           178      100%    100.2  0ca2b5bf96528ac5
+json     libc           ok           254      143%    114.8  0ca2b5bf96528ac5
+json     zmalloc        ok           198      111%    104.0  0ca2b5bf96528ac5
+json     zmalloc-debug  ok           342      193%    104.1  0ca2b5bf96528ac5
+json     jemalloc       ok           186      105%    102.1  0ca2b5bf96528ac5
+json     mimalloc       ok           437      246%    121.9  0ca2b5bf96528ac5
+cli      zendmm         ok           239      100%     49.3  b38733c49d5ead45
+cli      libc           ok           291      122%     52.8  b38733c49d5ead45
+cli      zmalloc        ok           273      114%     51.7  b38733c49d5ead45
+cli      zmalloc-debug  ok           379      158%     51.9  b38733c49d5ead45
+cli      jemalloc       ok           270      113%     57.7  b38733c49d5ead45
+cli      mimalloc       ok          1127      472%     67.4  b38733c49d5ead45
+
+all configurations passed and agree
+===== debian
+php:  PHP 8.6.1 (cli) (built: Dec 19 2026 02:20:30) (ZTS)
+libc: glibc; jemalloc: /usr/lib/x86_64-linux-gnu/libjemalloc.so.2; mimalloc: /usr/lib/x86_64-linux-gnu/libmimalloc.so.3; scale 1, 3 run(s) each
+
+case     config         result   wall ms   vs zend   RSS MB  digest
+objects  zendmm         ok            90      100%     64.1  9eef69f2f03484fa
+objects  libc           ok            83       92%     57.8  9eef69f2f03484fa
+objects  zmalloc        ok            91      101%     58.2  9eef69f2f03484fa
+objects  zmalloc-debug  ok           117      130%     59.5  9eef69f2f03484fa
+objects  jemalloc       ok           101      113%     72.4  9eef69f2f03484fa
+objects  mimalloc       ok            82       91%     61.2  9eef69f2f03484fa
+arrays   zendmm         ok          1284      100%    113.2  8241681a34751377
+arrays   libc           ok           708       55%    128.8  8241681a34751377
+arrays   zmalloc        ok          1293      101%    114.0  8241681a34751377
+arrays   zmalloc-debug  ok          1573      123%    114.0  8241681a34751377
+arrays   jemalloc       ok           727       57%    133.8  8241681a34751377
+arrays   mimalloc       ok           646       50%    132.6  8241681a34751377
+json     zendmm         ok           168      100%    103.4  0ca2b5bf96528ac5
+json     libc           ok           222      132%    107.9  0ca2b5bf96528ac5
+json     zmalloc        ok           191      114%    107.7  0ca2b5bf96528ac5
+json     zmalloc-debug  ok           332      198%    107.9  0ca2b5bf96528ac5
+json     jemalloc       ok           198      117%    105.8  0ca2b5bf96528ac5
+json     mimalloc       ok           202      120%    114.0  0ca2b5bf96528ac5
+cli      zendmm         ok           258      100%     52.5  b38733c49d5ead45
+cli      libc           ok           264      102%     54.4  b38733c49d5ead45
+cli      zmalloc        ok           267      104%     55.6  b38733c49d5ead45
+cli      zmalloc-debug  ok           392      152%     55.7  b38733c49d5ead45
+cli      jemalloc       ok           260      101%     60.9  b38733c49d5ead45
+cli      mimalloc       ok           251       97%     64.1  b38733c49d5ead45
+
+all configurations passed and agree

@@ -1,0 +1,14 @@
+# PHP 8.6 on Alpine (musl): the PHP test cases under ZendMM, musl, zmalloc,
+# jemalloc and mimalloc.
+#   docker build -f tests/php/Dockerfile.alpine -t zmalloc-php-alpine .
+#   docker run --rm zmalloc-php-alpine                 # tests/php/run.sh 3
+ARG PHP_IMAGE=php:8.6-fpm-alpine
+FROM ${PHP_IMAGE}
+RUN apk add --no-cache build-base linux-headers jemalloc mimalloc2
+WORKDIR /zmalloc
+COPY Makefile ./
+COPY src src
+COPY tests tests
+COPY bench/runstat.c bench/runstat.c
+RUN make build/libzmalloc.so build/libzmalloc-debug.so build/runstat
+CMD ["tests/php/run.sh", "3"]

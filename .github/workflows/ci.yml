@@ -55,3 +55,27 @@ jobs:
       - uses: actions/checkout@v4
       - run: make CFLAGS="-O2 -Wall -Wextra -Werror -Wshadow -Wpointer-arith -Wstrict-prototypes"
       - run: make B=build-ub CFLAGS="-O1 -g -fsanitize=undefined -fno-sanitize-recover=all" test
+
+  php86:
+    name: PHP 8.6 ${{ matrix.os }} (objects, arrays, JSON, CLI)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [alpine, debian]
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f tests/php/Dockerfile.${{ matrix.os }} -t zmalloc-php .
+      - run: docker run --rm zmalloc-php tests/php/run.sh 1
+
+  drupal-umami:
+    name: Drupal Umami on PHP 8.6 ${{ matrix.os }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [alpine, debian]
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -f tests/drupal/Dockerfile.${{ matrix.os }} -t zmalloc-umami .
+      - run: docker run --rm zmalloc-umami tests/drupal/run.sh 100 4

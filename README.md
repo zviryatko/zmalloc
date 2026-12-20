@@ -128,6 +128,16 @@ alignments up to 4 KB, and a huge mapping beyond. `malloc_usable_size` reads
 the page record without taking the lock; Ruby's GC calls it on every
 allocation and free.
 
+Every chunk and huge block is also recorded in a two-level **address map**
+with one entry per 2 MB of address space (a 128 KB table of 64 KB leaves,
+mapped on first use). `free`, `realloc` and `malloc_usable_size` look a
+pointer up there before reading anything at its address, so a pointer that
+zmalloc never handed out (a stack address, a block from another allocator,
+ld.so's start-up allocator under glibc `LD_PRELOAD`) never makes `free`
+fault: release builds ignore it, the debug build aborts, `realloc` aborts
+(its size is unknown) and `malloc_usable_size` returns 0. Huge blocks are
+found through the same map in constant time.
+
 ## Tuning
 
 | environment variable | default | meaning |
@@ -140,10 +150,30 @@ allocation and free.
 
 A memory-tight worker might run with `ZMALLOC_RETAIN_KB=4096`; a latency-tight
 one with `ZMALLOC_RETAIN_KB=65536 ZMALLOC_CACHE_CHUNKS=8`.
-Every build aborts on a double free of a small block: a freed slot holds a
-marker in its second word, and only a block that holds it is looked up in its
-run's free list. `libzmalloc-debug.so` also poisons freed memory and checks
-every `free` against the run's free list (interior pointers too).
+`ZMALLOC_RETAIN_KB=0` purges in batches of at least 256 KB, not on every
+free; the two size settings are clamped (64 GB, 4,096 chunks).
+
+Every build checks frees and free lists:
+
+- a small pointer must be the start of a slot that was handed out (an
+  interior or never-used pointer aborts);
+- a double free of a small block aborts: a freed slot holds a per-slot marker
+  in its second word, and only a block that holds it is looked up in its run's
+  free list;
+- free-list links are stored XOR-ed with a per-process secret (from the
+  kernel's `AT_RANDOM`) and the slot address, and `malloc` aborts on a link
+  that leaves its run, so a write after free cannot hand out an arbitrary
+  address.
+
+`libzmalloc-debug.so` also poisons freed memory and checks every `free`
+against the run's whole free list.
+
+zmalloc, like every lock-based `malloc`, is not async-signal-safe. A signal
+handler that calls `malloc` while its thread is inside `malloc` aborts with
+`malloc re-entered by the thread that holds its lock` instead of hanging (the
+lock word holds the owner's thread id). If `madvise` fails, purging recovers:
+`MADV_FREE` falls back to `MADV_DONTNEED`, a transient error is retried at the
+next purge, and only `EINVAL` for `MADV_DONTNEED` turns purging off.
 
 ## PHP-FPM
 
@@ -199,10 +229,28 @@ from the C standard, POSIX, and what musl, glibc and jemalloc actually do:
 | `stress` | randomised malloc/calloc/realloc/aligned_alloc/free with content, zeroing, alignment and usable-size verification over all size tiers |
 | `double_free` | a block freed twice aborts, small or large, whatever else its run holds; a live block whose data matches the freed-slot marker frees normally |
 | `return_memory` | the zmalloc-specific property: RSS falls back to the retain cap after freeing 256 MB of page-tier blocks and after freeing one million small objects; `malloc_trim` releases the rest; a 40 MB block costs nothing after `free` |
+| `hardening` | `free` of stack, static, unmapped and foreign-mmap pointers never segfaults; an interior pointer and a corrupted free-list link abort; `malloc` from a signal handler that interrupted `malloc` aborts instead of hanging; 300 huge blocks freed out of order; `malloc_trim` returns whether it released memory; `reallocarray`, `valloc`, `pvalloc`, `mallinfo2`; `realloc(p, 0)` as the libc does it |
+
+PHP and Drupal, each under stock PHP (ZendMM), `USE_ZEND_ALLOC=0` with the
+libc allocator (musl or glibc), zmalloc, the zmalloc debug build, jemalloc and
+mimalloc:
+
+| test | what it checks |
+|---|---|
+| `tests/php/` | PHP 8.6 CLI scripts: objects (cycles and the cycle collector, destructors, clone, enums, readonly, closures, generators, fibers, `WeakMap`, serialize), arrays (packed and hash tables up to 2^20 elements, copy-on-write, references, sorting, the `array_*` library, SPL), JSON (round trips, pretty print, 3 MB documents, 30,000 small ones, errors and depth limits) and the CLI (child processes with pipes and exit codes, `exec`, output buffering, regex, zlib, CSV files, generated includes). Each script must succeed and produce the same digest of its results as stock PHP |
+| `tests/drupal/` | Drupal 11 with the Umami demo profile on php-fpm + nginx + SQLite: admin login, 14 public and admin pages must return the same status and the same HTML (random tokens masked) as stock PHP, then a load of every public page and an admin page; no failed request and no worker crash |
+
+```sh
+docker build -f tests/php/Dockerfile.alpine -t zmalloc-php-alpine . && docker run --rm zmalloc-php-alpine
+docker build -f tests/php/Dockerfile.debian -t zmalloc-php-debian . && docker run --rm zmalloc-php-debian
+docker build -f tests/drupal/Dockerfile.alpine -t zmalloc-umami-alpine . && docker run --rm zmalloc-umami-alpine
+docker build -f tests/drupal/Dockerfile.debian -t zmalloc-umami-debian . && docker run --rm zmalloc-umami-debian
+```
 
 CI (`.github/workflows/ci.yml`) runs the suite inside Alpine 3.19, 3.21 and
 edge containers on x86_64, Alpine 3.21 on aarch64 under QEMU, on Ubuntu with
-glibc, and builds with `-Werror` and UBSan.
+glibc, builds with `-Werror` and UBSan, and runs the PHP 8.6 and Drupal Umami
+tests on Alpine and Debian.
 
 ## Benchmarks
 
@@ -245,7 +293,19 @@ Drupal) and `USE_ZEND_ALLOC=0` set-ups (see [PHP-FPM](#php-fpm)).
 - One global lock. Fine for PHP, Ruby, Python and most servers that fork
   workers; not for a multithreaded allocator-bound program (use jemalloc or
   mimalloc there).
-- No `mallinfo`, `mallopt`, `valloc`, `pvalloc`; `malloc_trim(0)` is provided.
+- `malloc_trim(0)`, `mallinfo`/`mallinfo2` (page-granular), `valloc`,
+  `pvalloc`, `reallocarray` and `malloc_stats` are provided; `mallopt` accepts
+  nothing (returns 0).
+- `realloc(p, 0)` follows the libc it is built against: musl returns a
+  minimal block (as mallocng does), glibc frees and returns `NULL`.
+- No quarantine: a stale pointer to a slot that was freed and handed out
+  again is not detected.
+- glibc only: PHP loads shared extensions with `RTLD_DEEPBIND`, so an
+  extension can bind to glibc's own `malloc` while PHP uses the preloaded one.
+  That breaks every preloaded allocator, jemalloc and mimalloc too, on
+  distribution PHP builds (Ubuntu's `php8.3` aborts in `munmap_chunk()` with
+  `USE_ZEND_ALLOC=0`); the official Docker images, which build most extensions
+  in, work.
 - Small sizes are rounded to 16-byte classes (a 24-byte object costs 32 bytes) and 3.5–14 KB requests to 1.25× classes (a 4,097-byte request costs 5 KB; without those classes it would cost a whole 8 KB, which is what made Ruby heaps 10 % larger than under jemalloc).
 - Huge blocks are 2 MB granular in address space (not in RSS).
 

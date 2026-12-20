@@ -152,6 +152,47 @@ Where the time goes, one worker, perf at 3 kHz, per request of the article page:
   on this machine. It is the same for all allocators and dilutes the
   differences above.
 
+## PHP 8.6.1 and Drupal Umami, musl and glibc (2026-12-20)
+
+`tests/php/` and `tests/drupal/` after the issue #3 fixes, official
+`php:8.6-fpm-alpine` and `php:8.6-fpm-trixie` images (both ZTS builds), on a
+4-vCPU cloud container, unpinned, so differences under about 10 % are noise.
+Raw output: [results/2026-12-20-php86-cases.txt](results/2026-12-20-php86-cases.txt)
+and [results/2026-12-20-umami-php86.txt](results/2026-12-20-umami-php86.txt).
+Every configuration passed and produced the same results as stock PHP.
+
+PHP CLI scripts, wall time vs stock PHP (median of 3) · peak RSS MB:
+
+| script | libc musl | zmalloc musl | jemalloc musl | mimalloc musl | libc glibc | zmalloc glibc | jemalloc glibc | mimalloc glibc |
+|---|---|---|---|---|---|---|---|---|
+| objects | 132 % · 58 | 93 % · 54 | 107 % · 68 | 103 % · 70 | 92 % · 58 | 101 % · 58 | 113 % · 72 | 91 % · 61 |
+| arrays | 109 % · 131 | 105 % · 110 | 66 % · 127 | 106 % · 154 | 55 % · 129 | 101 % · 114 | 57 % · 134 | 50 % · 133 |
+| json | 143 % · 115 | 111 % · 104 | 105 % · 102 | 246 % · 122 | 132 % · 108 | 114 % · 108 | 117 % · 106 | 120 % · 114 |
+| cli | 122 % · 53 | 114 % · 52 | 113 % · 58 | 472 % · 67 | 102 % · 54 | 104 % · 56 | 101 % · 61 | 97 % · 64 |
+
+`arrays` is the outlier: zmalloc and ZendMM both take about 620,000 page
+faults there against 44,000–66,000 for glibc and jemalloc, because both unmap a
+huge block (> 2 MB) on free and fault it in again on the next one. Keeping a
+few freed huge mappings would close that gap; it is not part of this change.
+
+Drupal 11.5 Umami demo (SQLite, page caches off, 4 static fpm workers,
+`USE_ZEND_ALLOC=0 USE_TRACKED_ALLOC=1` for all but zendmm), 500 requests per
+URL on six public pages plus 100 on `/admin/content`, 4 clients; req/s is the
+harmonic mean over the URLs, RSS summed over the workers afterwards:
+
+| config | musl req/s | musl RSS MB | glibc req/s | glibc RSS MB |
+|---|---|---|---|---|
+| zendmm (stock) | 71.4 (100 %) | 339 | 78.9 (100 %) | 364 |
+| libc | 43.8 (61 %) | 276 | 57.5 (73 %) | 335 |
+| zmalloc | 57.5 (80 %) | 308 | 59.4 (75 %) | 309 |
+| zmalloc-debug | 48.8 (68 %) | 307 | 47.7 (60 %) | 326 |
+| jemalloc | 60.9 (85 %) | 321 | 61.5 (78 %) | 338 |
+| mimalloc | 50.8 (71 %) | 353 | 58.2 (74 %) | 353 |
+
+The fixes themselves cost little: on the PHP scripts the old and new
+`libzmalloc.so` were within 1–2 % of each other in CPU time (7 runs each,
+inside the run-to-run spread).
+
 ## Allocator alone
 
 Replay of 12.3 million recorded PHP malloc/free/realloc calls, ns per call:

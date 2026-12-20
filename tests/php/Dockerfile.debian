@@ -1,0 +1,15 @@
+# PHP 8.6 on Debian trixie (glibc): the PHP test cases under ZendMM, glibc,
+# zmalloc, jemalloc and mimalloc.
+#   docker build -f tests/php/Dockerfile.debian -t zmalloc-php-debian .
+#   docker run --rm zmalloc-php-debian                 # tests/php/run.sh 3
+ARG PHP_IMAGE=php:8.6-fpm-trixie
+FROM ${PHP_IMAGE}
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev make libjemalloc2 libmimalloc3 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /zmalloc
+COPY Makefile ./
+COPY src src
+COPY tests tests
+COPY bench/runstat.c bench/runstat.c
+RUN make build/libzmalloc.so build/libzmalloc-debug.so build/runstat
+CMD ["tests/php/run.sh", "3"]

@@ -1,0 +1,22 @@
+# Drupal 11 Umami demo on PHP 8.6 / Debian trixie (glibc): php-fpm + nginx + SQLite.
+#   docker build -f tests/drupal/Dockerfile.debian -t zmalloc-umami-debian .
+#   docker run --rm zmalloc-umami-debian               # tests/drupal/run.sh 500 4
+ARG PHP_IMAGE=php:8.6-fpm-trixie
+FROM ${PHP_IMAGE}
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev make libjemalloc2 libmimalloc3 \
+      nginx apache2-utils curl git unzip libpng-dev libjpeg62-turbo-dev libfreetype-dev libwebp-dev \
+    && docker-php-ext-configure gd --with-jpeg --with-freetype --with-webp \
+    && docker-php-ext-install -j"$(nproc)" gd \
+    && curl -fsSL -o /usr/local/bin/composer https://github.com/composer/composer/releases/latest/download/composer.phar \
+    && chmod +x /usr/local/bin/composer && rm -rf /var/lib/apt/lists/*
+ARG COMPOSER_FLAGS=
+ARG TRANSLATIONS_OFFLINE=0
+COPY tests/drupal/install.sh tests/drupal/setup.php /tmp/
+RUN COMPOSER_FLAGS="$COMPOSER_FLAGS" TRANSLATIONS_OFFLINE="$TRANSLATIONS_OFFLINE" sh /tmp/install.sh
+WORKDIR /zmalloc
+COPY Makefile ./
+COPY src src
+COPY bench/runstat.c bench/runstat.c
+RUN make build/libzmalloc.so build/libzmalloc-debug.so
+COPY tests tests
+CMD ["tests/drupal/run.sh", "500", "4"]

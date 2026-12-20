@@ -1,0 +1,32 @@
+php:  PHP 8.6.1 (cli) (built: Dec 17 2026 14:45:11) (ZTS)
+libc: musl; jemalloc: /usr/lib/libjemalloc.so.2; mimalloc: /usr/lib/libmimalloc.so.2; 4 fpm workers; load: 500 requests per URL, 4 concurrent
+
+config         pages       req/s   vs zend   failed worker RSS MB
+zendmm         ok           71.4      100%        0        338.8
+libc           ok           43.8       61%        0        275.6
+zmalloc        ok           57.5       80%        0        307.7
+zmalloc-debug  ok           48.8       68%        0        307.4
+jemalloc       ok           60.9       85%        0        321.2
+mimalloc       ok           50.8       71%        0        352.7
+
+pages: status codes and page contents compared with zendmm (random tokens masked)
+all configurations passed
+
+php:  PHP 8.6.1 (cli) (built: Dec 19 2026 02:20:30) (ZTS)
+libc: glibc; jemalloc: /usr/lib/x86_64-linux-gnu/libjemalloc.so.2; mimalloc: /usr/lib/x86_64-linux-gnu/libmimalloc.so.3; 4 fpm workers; load: 500 requests per URL, 4 concurrent
+
+config         pages       req/s   vs zend   failed worker RSS MB
+zendmm         ok           78.9      100%        0        363.5
+libc           ok           57.5       73%        0        334.5
+zmalloc        ok           59.4       75%        0        308.7
+  /en/admin/reports/status differs from zendmm:
+    -        Last run N min N sec ago
+    +        Last run N min ago
+zmalloc-debug  DIFF         47.7       60%        0        326.4
+jemalloc       ok           61.5       78%        0        338.1
+mimalloc       ok           58.2       74%        0        353.4
+
+pages: status codes and page contents compared with zendmm (random tokens masked)
+FAILURES above
+
+(the zmalloc-debug DIFF above was the page check's 'N min N sec ago' mask, fixed in tests/drupal/run.sh; re-run at 50 requests: all configurations passed)
